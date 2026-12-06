@@ -370,8 +370,13 @@ pub enum InternalData {
     /// closure); the record's slots are the values it captured.
     HostFn(crate::vm::native::HostBody),
     /// An embedder's value attached to a host object
-    /// (`InternalTag::HostData`).
-    HostData(alloc::rc::Rc<dyn core::any::Any>),
+    /// (`InternalTag::HostData`), and the bytes the embedder declared it
+    /// holds outside the heap: its external bytes, the record's
+    /// [`Record::extra_bytes`], which count toward the trigger and the cap.
+    HostData {
+        data: alloc::rc::Rc<dyn core::any::Any>,
+        bytes: usize,
+    },
     /// A host exotic object's class and datum (`InternalTag::HostData` of
     /// an `ObjectKind::HostExotic`).
     HostExotic(crate::vm::exotic::HostExotic),
@@ -404,12 +409,25 @@ impl Record for Internal {
             data: InternalData::None,
         }
     }
+
+    /// A host object's external bytes; 0 for every other record, whose
+    /// owned bytes are charged by the calls that grow them
+    /// ([`Internal::owned_bytes`]). The internals arena's extra bytes are
+    /// therefore the heap's external bytes ([`super::Heap::external_bytes`]).
+    #[inline(always)]
+    fn extra_bytes(&self) -> usize {
+        match self.data {
+            InternalData::HostData { bytes, .. } => bytes,
+            _ => 0,
+        }
+    }
 }
 
 impl Internal {
     /// Bytes owned outside the arena: charged to the trigger by the
     /// allocating calls that grow them, not tracked by the arena (the slots
-    /// change size after allocation).
+    /// change size after allocation). A host object's external bytes are
+    /// not among them: the arena tracks those ([`Record::extra_bytes`]).
     pub fn owned_bytes(&self) -> usize {
         self.slots.capacity() * size_of::<Value>()
             + match &self.data {
@@ -419,7 +437,7 @@ impl Internal {
                 | InternalData::View(_)
                 | InternalData::Module(_)
                 | InternalData::HostFn(_)
-                | InternalData::HostData(_)
+                | InternalData::HostData { .. }
                 | InternalData::HostExotic(_) => 0,
                 InternalData::Exports(keys) => keys.len() * 8,
                 InternalData::Buffer(buffer) => buffer.owned_bytes(),

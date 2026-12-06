@@ -209,19 +209,23 @@ pub(crate) fn host_function(
     result
 }
 
-/// [`NativeCx::new_host_object`] over the heap alone.
+/// [`NativeCx::new_host_object_sized`] over the heap alone.
 pub(crate) fn host_object(
     heap: &mut Heap,
     prototype: Option<ObjectId>,
     data: Rc<dyn Any>,
+    bytes: usize,
 ) -> Result<ObjectId, HeapError> {
+    if bytes != 0 {
+        heap.external_room(bytes)?;
+    }
     heap.alloc_internal(
         ObjectKind::Builtin,
         InternalTag::HostData,
         prototype,
         4,
         &[],
-        InternalData::HostData(data),
+        InternalData::HostData { data, bytes },
         0,
     )
 }
@@ -532,7 +536,48 @@ impl NativeCx<'_> {
         prototype: Option<ObjectId>,
         data: Rc<dyn Any>,
     ) -> Result<ObjectId, HeapError> {
-        host_object(self.heap, prototype, data)
+        host_object(self.heap, prototype, data, 0)
+    }
+
+    /// [`NativeCx::new_host_object`] for a datum that holds `bytes` outside
+    /// the heap (a tensor's storage, a native buffer): its external bytes,
+    /// which count toward the collector's trigger and the heap cap as the
+    /// heap's own bytes do. Past the cap, after a collection, the call fails
+    /// with `OutOfMemory`. The bytes leave the runtime's sum
+    /// ([`NativeCx::external_bytes`]) when the object is collected, though
+    /// a clone of the datum the embedder still holds keeps its memory.
+    pub fn new_host_object_sized(
+        &mut self,
+        prototype: Option<ObjectId>,
+        data: Rc<dyn Any>,
+        bytes: usize,
+    ) -> Result<ObjectId, HeapError> {
+        host_object(self.heap, prototype, data, bytes)
+    }
+
+    /// The external bytes of a host object
+    /// ([`NativeCx::new_host_object_sized`]); `None` for any other object,
+    /// a host exotic object included.
+    pub fn host_object_size(&self, object: ObjectId) -> Option<usize> {
+        self.heap.host_object_bytes(object)
+    }
+
+    /// Sets the external bytes of a host object, as when its datum grows or
+    /// releases its storage; `false`, changing nothing, for any other
+    /// object. Growth is charged to the trigger, which may collect, and
+    /// past the cap, after a collection, fails with `OutOfMemory`, leaving
+    /// the size as it was.
+    pub fn set_host_object_size(
+        &mut self,
+        object: ObjectId,
+        bytes: usize,
+    ) -> Result<bool, HeapError> {
+        self.heap.set_host_object_bytes(object, bytes)
+    }
+
+    /// The external bytes of the runtime's live host objects.
+    pub fn external_bytes(&self) -> usize {
+        self.heap.external_bytes()
     }
 
     /// Registers a host exotic class: objects made with the returned class
@@ -577,7 +622,7 @@ impl NativeCx<'_> {
             return None;
         }
         match &self.heap.internal(object).data {
-            InternalData::HostData(data) => Some(Rc::clone(data)),
+            InternalData::HostData { data, .. } => Some(Rc::clone(data)),
             InternalData::HostExotic(exotic) => Some(Rc::clone(&exotic.data)),
             _ => None,
         }

@@ -54,6 +54,8 @@ A panic inside a host function unwinds to the embedder's call. The runtime is th
 
 <!-- include: examples/host.rs#host-object -->
 
+When the value holds memory the heap does not see, such as a tensor's storage or a native buffer, `new_host_object_sized(value, prototype, bytes)` declares it. Those external bytes count toward the collector's trigger and the heap cap as the heap's own bytes do, so a script that makes many large host objects and drops them collects as it goes, and one that keeps them past the cap gets the catchable `InternalError: out of memory` ([Errors and limits](./limits.md#the-heap-cap)). `set_host_object_size(&object, bytes)` changes the figure when the value grows or releases its storage, `host_object_size(&object)` reads it, and `Runtime::external_bytes()` gives the runtime's total, from which a collected object's bytes are subtracted.
+
 A host object is `typeof` `"object"`, prints as `Object { … }`, and is `[object Object]` to `Object.prototype.toString` unless its prototype defines `Symbol.toStringTag`.
 
 ## Promises Rust settles

@@ -175,6 +175,25 @@ impl ModuleScope<'_> {
         }
     }
 
+    /// A host object holding `bytes` outside the heap, as
+    /// [`Js::new_host_object_sized`](super::Js::new_host_object_sized)
+    /// makes one.
+    pub fn new_host_object_sized<T: 'static>(
+        &mut self,
+        value: T,
+        prototype: Option<&ObjectRef>,
+        bytes: usize,
+    ) -> Result<ObjectRef, RuntimeError> {
+        let prototype = prototype.and_then(|prototype| prototype.core_value().as_object());
+        let object =
+            self.compiler
+                .new_host_object_sized(prototype, std::rc::Rc::new(value), bytes)?;
+        match self.hold(oxide_core::Value::object(object)) {
+            Value::Object(object) => Ok(object),
+            _ => Err(RuntimeError::Invariant("a new host object")),
+        }
+    }
+
     /// A new error object of `kind` with `message`.
     pub fn new_native_error(
         &mut self,

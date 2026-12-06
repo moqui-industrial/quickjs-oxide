@@ -9,7 +9,7 @@ Every crate keeps `unsafe_code = "forbid"`, and a runtime has one realm.
 | Module | Crate | Content |
 | --- | --- | --- |
 | `builtins` (`natives!`) | `quickjs-oxide-core` | `Native::HostFunction`, `Native::HostConstructor` |
-| `heap::object` | `quickjs-oxide-core` | `InternalData::HostFn`, `InternalData::HostData`, `InternalTag::HostData` |
+| `heap::object` | `quickjs-oxide-core` | `InternalData::HostFn`, `InternalData::HostData { data, bytes }`, `InternalTag::HostData`; `Internal`'s `Record::extra_bytes` (a host object's external bytes) |
 | `vm::native` | `quickjs-oxide-core` | `HostFn`, `HostBody`, `NativeCall`, the trampoline `host_call` |
 | `vm::exotic` | `quickjs-oxide-core` | `ExoticHooks`, `ExoticClass`, `HostExotic`, the hook dispatch `vm::object` calls for `ObjectKind::HostExotic` |
 | `embed` | `quickjs-oxide-core` | `NativeCx`, which holds every embedder operation (`Runtime` delegates to it); host functions and objects, promise capabilities, the buffer operations, the interrupt flag |
@@ -31,7 +31,7 @@ The tests are `core/tests/host.rs` (the core's host functions and objects), `tes
 
 **Two natives.** `Native::HostFunction` and `Native::HostConstructor` sit at the end of `natives!` with the trampoline as their function. `HostConstructor` is declared a constructor, so `new` of a `HostFunction` throws `TypeError: not a constructor` through the existing check. Neither is frameless: a host function named `h` is listed in a backtrace as `at h (native)`, as QuickJS lists a C function.
 
-**The body lives in the data object.** A host function is a native closure. Its `FunctionRecord::scope` is an `InternalTag::NativeData` record whose slots hold the JavaScript values the embedder captured (traced like every internal slot), and whose data is `InternalData::HostFn(HostBody)`, an `Rc<dyn HostFn>`. A host object's datum is `InternalData::HostData(Rc<dyn Any>)` on the same kind of record. `Internal::owned_bytes` counts both as 0. The sweep writes `Internal::vacant()` over a freed record, so a body or a datum drops when its object is collected, or at the runtime's drop; the function object's lifetime is the closure's lifetime, with no side table.
+**The body lives in the data object.** A host function is a native closure. Its `FunctionRecord::scope` is an `InternalTag::NativeData` record whose slots hold the JavaScript values the embedder captured (traced like every internal slot), and whose data is `InternalData::HostFn(HostBody)`, an `Rc<dyn HostFn>`. A host object's datum is `InternalData::HostData { data, bytes }` on the same kind of record: an `Rc<dyn Any>` and its external bytes. `Internal::owned_bytes` counts both as 0; the external bytes are the record's `Record::extra_bytes`, so the internals arena tracks them through allocation, `set_host_object_size` (`Arena::adjust_extra`) and the sweep, and `Heap::external_bytes()` reads its total. The sweep writes `Internal::vacant()` over a freed record, so a body or a datum drops when its object is collected, or at the runtime's drop; the function object's lifetime is the closure's lifetime, with no side table.
 
 The body is an `Rc` because a host function is re-entrant: JavaScript calls it, it calls back into JavaScript, which calls it again. The trampoline clones the `Rc` out of the record, which ends the heap borrow, and calls through the clone. Mutable state goes in a `Cell` or `RefCell` inside the closure.
 
@@ -41,7 +41,7 @@ The body is an `Rc` because a host function is re-entrant: JavaScript calls it, 
 
 ## Host objects
 
-A host object is an `ObjectKind::Builtin` object with the embedder's prototype and an `InternalTag::HostData` record. It prints as `Object { … }`, is `[object Object]` to `Object.prototype.toString` unless its prototype defines `Symbol.toStringTag`, and is `typeof` `"object"`. `host_data` returns the datum as an `Rc`, so the API hands out a clone without borrowing the heap across the embedder's code. A `Drop` of a datum that releases an `ObjectRef` of the same runtime is deferred like any release made while the runtime is borrowed; a `Drop` that calls an API method gets `RuntimeError::Reentered`.
+A host object is an `ObjectKind::Builtin` object with the embedder's prototype and an `InternalTag::HostData` record. `new_host_object_sized(value, prototype, bytes)` declares the bytes the datum holds outside the heap (a tensor's storage); they count toward the collector's trigger and the heap cap as the heap's own bytes do ([Heap, the memory cap](heap.md#the-memory-cap)), `set_host_object_size` changes them, `host_object_size` reads them, and `Runtime::external_bytes()` and `MemoryReport::external_bytes` give the total. `new_host_object` declares 0. It prints as `Object { … }`, is `[object Object]` to `Object.prototype.toString` unless its prototype defines `Symbol.toStringTag`, and is `typeof` `"object"`. `host_data` returns the datum as an `Rc`, so the API hands out a clone without borrowing the heap across the embedder's code. A `Drop` of a datum that releases an `ObjectRef` of the same runtime is deferred like any release made while the runtime is borrowed; a `Drop` that calls an API method gets `RuntimeError::Reentered`.
 
 ## Host exotic objects
 

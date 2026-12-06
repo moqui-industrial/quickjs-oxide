@@ -80,7 +80,7 @@ To give scripts more room, run the runtime on a thread with a large stack and ca
 
 `RuntimeOptions::heap` is a `HeapLimits { max_bytes }`. The default `usize::MAX` means no cap. `RuntimeOptions::from(HeapLimits { .. })` builds options with only the cap set.
 
-The cap applies to the bytes the heap reserves: the arenas holding objects, strings, shapes and the other records, the value heap, the tables beside them, code compiled at run time and regular-expression programs. Scripts compiled through `Context::eval*` and `Context::compile*` without the `transient` option keep their code in a separate code store that the cap does not count. `MemoryReport::reserved_bytes()` is the figure the cap is compared against.
+The cap applies to the bytes the heap reserves: the arenas holding objects, strings, shapes and the other records, the value heap, the tables beside them, code compiled at run time, regular-expression programs, and the external bytes host objects declare ([Rust functions](./functions.md#host-objects)). Scripts compiled through `Context::eval*` and `Context::compile*` without the `transient` option keep their code in a separate code store that the cap does not count. `MemoryReport::reserved_bytes()` is the figure the cap is compared against.
 
 When an allocation would cross the cap, the runtime collects first. If the heap would still cross it, JavaScript gets a catchable `InternalError: out of memory`, which the runtime creates up front so throwing it needs no memory. If the script does not catch it, the API call returns `RuntimeError::OutOfMemory`. An API call from Rust that cannot allocate returns `RuntimeError::OutOfMemory` too.
 
@@ -113,7 +113,8 @@ A larger `min_heap` or `growth` means fewer collections and more memory. With `R
 - `values`, the value heap's slots, free ranges and reserved bytes;
 - `code`, the code units, instructions, position tables, source text and regular-expression programs;
 - the atom table, the register file's capacity and high-water mark, and the inline caches;
-- `gc`, the collector's `GcStats`, with `allocated_since_gc`, `threshold`, `budget` and `cap`.
+- `gc`, the collector's `GcStats`, with `allocated_since_gc`, `threshold`, `budget` and `cap`;
+- `external_bytes`, the host objects' declared bytes, also counted in `internals` (`Runtime::external_bytes()` reads it alone).
 
 `MemoryReport` implements `Display` as the table `qjs --memory-report` prints.
 

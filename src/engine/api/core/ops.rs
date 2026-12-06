@@ -1549,6 +1549,33 @@ impl View<'_> {
         Ok(self.lift_object(object))
     }
 
+    pub(crate) fn new_host_object_sized<T: 'static>(
+        &mut self,
+        value: T,
+        prototype: Option<&ObjectRef>,
+        bytes: usize,
+    ) -> JsResult<ObjectRef> {
+        let prototype = prototype.map(|p| self.object(p)).transpose()?;
+        let object = self
+            .core
+            .new_host_object_sized(prototype, Rc::new(value), bytes)?;
+        Ok(self.lift_object(object))
+    }
+
+    pub(crate) fn host_object_size(&mut self, object: &ObjectRef) -> JsResult<Option<usize>> {
+        let id = self.object(object)?;
+        Ok(self.core.host_object_size(id))
+    }
+
+    pub(crate) fn set_host_object_size(
+        &mut self,
+        object: &ObjectRef,
+        bytes: usize,
+    ) -> JsResult<bool> {
+        let id = self.object(object)?;
+        Ok(self.core.set_host_object_size(id, bytes)?)
+    }
+
     /// The host datum of the value `[[Get]]` of `key` on the core object
     /// `id` gives, with no handle made for that value.
     pub(crate) fn raw_property_host_data<T: 'static>(
@@ -1953,6 +1980,27 @@ js_ops! {
     /// An object inheriting from `prototype` (`None` for null) holding
     /// `value`, which drops when the object is collected.
     fn new_host_object[T: 'static](&mut self, value: T, prototype: Option<&ObjectRef>) -> JsResult<ObjectRef>;
+    /// [`Js::new_host_object`] for a value that holds `bytes` outside the
+    /// heap (a tensor's storage, a native buffer): its external bytes,
+    /// which count toward the collector's trigger and the heap cap as the
+    /// heap's own bytes do, so a script that makes many such objects
+    /// collects as often as one that makes as many bytes of arrays. Past
+    /// the cap, after a collection, the call fails with
+    /// [`RuntimeError::OutOfMemory`] (in a host function, the script's
+    /// catchable `InternalError: out of memory`). The bytes leave
+    /// [`Runtime::external_bytes`](super::Runtime::external_bytes) when the
+    /// object is collected.
+    fn new_host_object_sized[T: 'static](&mut self, value: T, prototype: Option<&ObjectRef>, bytes: usize) -> JsResult<ObjectRef>;
+    /// The external bytes of a host object ([`Js::new_host_object_sized`];
+    /// 0 for one [`Js::new_host_object`] made); `None` for any other
+    /// object, a host exotic object included.
+    fn host_object_size(&mut self, object: &ObjectRef) -> JsResult<Option<usize>>;
+    /// Sets the external bytes of a host object, as when its value grows or
+    /// releases its storage; `false`, changing nothing, for any other
+    /// object. Growth counts toward the trigger, which may collect, and
+    /// past the cap, after a collection, fails with
+    /// [`RuntimeError::OutOfMemory`], leaving the size as it was.
+    fn set_host_object_size(&mut self, object: &ObjectRef, bytes: usize) -> JsResult<bool>;
     /// The value a host object or a host exotic object holds; `None` for
     /// an ordinary object or a value of another type.
     fn host_data[T: 'static](&mut self, object: &ObjectRef) -> JsResult<Option<Rc<T>>>;

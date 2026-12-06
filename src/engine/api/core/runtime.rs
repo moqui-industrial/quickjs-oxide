@@ -702,6 +702,14 @@ impl Runtime {
         Ok(self.enter()?.core.memory_report())
     }
 
+    /// The external bytes of the live host objects
+    /// ([`Js::new_host_object_sized`](super::Js::new_host_object_sized)),
+    /// counted as part of the heap by the trigger and the cap. A collected
+    /// object's bytes leave the sum when it is swept.
+    pub fn external_bytes(&self) -> Result<usize, RuntimeError> {
+        Ok(self.enter()?.core.heap().external_bytes())
+    }
+
     /// What the runtime's atoms are: builtin, named by static or dynamic
     /// code, object keys only, or other (the shared-atoms probe,
     /// `docs/shared-atoms.md`).

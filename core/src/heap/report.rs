@@ -125,6 +125,10 @@ pub struct MemoryReport {
     pub table_bytes: usize,
     /// The heap cap in bytes; `usize::MAX` for none.
     pub cap: usize,
+    /// The external bytes of the live host objects
+    /// ([`Heap::external_bytes`]): part of the internals arena's used and
+    /// reserved bytes, not an addition to them.
+    pub external_bytes: usize,
 }
 
 impl MemoryReport {
@@ -209,6 +213,7 @@ impl Heap {
             budget: self.gc.budget(),
             table_bytes: self.table_bytes(),
             cap: self.gc.limits.max_bytes,
+            external_bytes: self.external_bytes(),
         }
     }
 }
@@ -252,11 +257,12 @@ impl fmt::Display for MemoryReport {
         )?;
         writeln!(
             f,
-            "ropes: {}; atoms: {} ({} pinned); tables {}",
+            "ropes: {}; atoms: {} ({} pinned); tables {}; external {}",
             kib(self.rope_bytes),
             self.atoms,
             self.pinned_atoms,
-            kib(self.table_bytes)
+            kib(self.table_bytes),
+            kib(self.external_bytes)
         )?;
         writeln!(
             f,

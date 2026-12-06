@@ -301,3 +301,141 @@ fn many_host_objects_survive_while_rooted() {
         assert_eq!(datum.downcast_ref::<u32>(), Some(&index));
     }
 }
+
+const MIB: usize = 1 << 20;
+
+/// Sized host objects whose references drop: their external bytes run the
+/// trigger, so the loop collects as it goes and the data are freed, where
+/// the objects' own few bytes would never reach a threshold.
+#[test]
+fn unreachable_sized_host_objects_are_collected_as_they_are_made() {
+    let mut runtime = runtime();
+    let watch = Rc::new(());
+    let before = runtime.heap().gc().stats.collections;
+    let mut peak = 0;
+    for _ in 0..100 {
+        runtime
+            .native_cx()
+            .new_host_object_sized(None, Rc::new(Watched(Rc::clone(&watch))), MIB)
+            .unwrap();
+        peak = peak.max(runtime.native_cx().external_bytes());
+    }
+    let collections = runtime.heap().gc().stats.collections - before;
+    assert!(collections >= 10, "{collections} collections for 100 MiB");
+    assert!(peak <= 16 * MIB, "{peak} external bytes at the peak");
+    assert!(Rc::strong_count(&watch) <= 17);
+    runtime.run_gc();
+    assert_eq!(runtime.native_cx().external_bytes(), 0);
+    assert_eq!(Rc::strong_count(&watch), 1, "every datum dropped");
+}
+
+/// Under a cap, a loop that drops its sized host objects stays under it;
+/// one that keeps them fails with `OutOfMemory` once a collection cannot
+/// make room, and the objects it kept keep their bytes until released.
+#[test]
+fn held_sized_host_objects_reach_the_heap_cap() {
+    let cap = 32 * MIB;
+    let mut runtime = Runtime::new(HeapLimits { max_bytes: cap }).unwrap();
+    for _ in 0..200 {
+        runtime
+            .native_cx()
+            .new_host_object_sized(None, Rc::new(()), MIB)
+            .unwrap();
+        assert!(runtime.heap().bytes() <= cap);
+    }
+    let mut held = Vec::new();
+    let error = loop {
+        match runtime
+            .native_cx()
+            .new_host_object_sized(None, Rc::new(()), MIB)
+        {
+            Ok(object) => held.push(runtime.hold(Value::object(object))),
+            Err(error) => break error,
+        }
+        assert!(held.len() <= 32, "the cap never stopped the loop");
+    };
+    assert_eq!(error, oxide_core::HeapError::OutOfMemory);
+    assert!(held.len() >= 16, "only {} MiB held", held.len());
+    assert_eq!(runtime.native_cx().external_bytes(), held.len() * MIB);
+    assert!(runtime.heap().bytes() <= cap);
+    assert_eq!(runtime.memory_report().external_bytes, held.len() * MIB);
+    assert_eq!(
+        runtime.memory_report().reserved_bytes(),
+        runtime.heap().bytes()
+    );
+    for handle in held {
+        runtime.release(handle);
+    }
+    runtime.run_gc();
+    assert_eq!(runtime.native_cx().external_bytes(), 0);
+    // With the bytes freed the runtime allocates again.
+    runtime
+        .native_cx()
+        .new_host_object_sized(None, Rc::new(()), MIB)
+        .unwrap();
+}
+
+#[test]
+fn a_host_objects_external_bytes_change_in_place() {
+    let cap = 32 * MIB;
+    let mut runtime = Runtime::new(HeapLimits { max_bytes: cap }).unwrap();
+    let object = runtime
+        .native_cx()
+        .new_host_object_sized(None, Rc::new(7_u8), 4 * MIB)
+        .unwrap();
+    let handle = runtime.hold(Value::object(object));
+    let plain = runtime
+        .native_cx()
+        .new_host_object(None, Rc::new(8_u8))
+        .unwrap();
+    runtime.hold(Value::object(plain));
+    let ordinary = runtime.new_object().unwrap();
+    runtime.hold(Value::object(ordinary));
+    let mut cx = runtime.native_cx();
+    assert_eq!(cx.host_object_size(object), Some(4 * MIB));
+    assert_eq!(cx.host_object_size(plain), Some(0));
+    assert_eq!(cx.host_object_size(ordinary), None);
+    assert_eq!(cx.external_bytes(), 4 * MIB);
+    assert_eq!(cx.set_host_object_size(object, 10 * MIB), Ok(true));
+    assert_eq!(cx.external_bytes(), 10 * MIB);
+    assert_eq!(cx.set_host_object_size(object, MIB), Ok(true));
+    assert_eq!(cx.external_bytes(), MIB);
+    assert_eq!(cx.set_host_object_size(plain, 2 * MIB), Ok(true));
+    assert_eq!(cx.external_bytes(), 3 * MIB);
+    assert_eq!(cx.set_host_object_size(ordinary, MIB), Ok(false));
+    assert_eq!(cx.host_object_size(ordinary), None);
+    // Growth past the cap fails and leaves the size as it was.
+    assert_eq!(
+        cx.set_host_object_size(object, cap),
+        Err(oxide_core::HeapError::OutOfMemory)
+    );
+    assert_eq!(cx.host_object_size(object), Some(MIB));
+    assert_eq!(cx.external_bytes(), 3 * MIB);
+    assert_eq!(
+        cx.host_data(object).unwrap().downcast_ref::<u8>(),
+        Some(&7),
+        "the object survived the collection the growth ran"
+    );
+    runtime.release(handle);
+    runtime.run_gc();
+    assert_eq!(runtime.native_cx().external_bytes(), 2 * MIB);
+}
+
+/// A declared size no heap could hold fails as the cap does instead of
+/// wrapping the collector's counts.
+#[test]
+fn an_impossible_external_size_is_out_of_memory() {
+    let mut runtime = runtime();
+    let mut cx = runtime.native_cx();
+    assert_eq!(
+        cx.new_host_object_sized(None, Rc::new(()), usize::MAX),
+        Err(oxide_core::HeapError::OutOfMemory)
+    );
+    let object = cx.new_host_object_sized(None, Rc::new(()), MIB).unwrap();
+    assert_eq!(
+        cx.set_host_object_size(object, usize::MAX),
+        Err(oxide_core::HeapError::OutOfMemory)
+    );
+    assert_eq!(cx.host_object_size(object), Some(MIB));
+    assert_eq!(cx.external_bytes(), MIB);
+}

@@ -1035,6 +1035,18 @@ impl Heap {
         check("function", &self.payloads.functions);
         check("bytecode", &self.payloads.bytecode);
         check("internal", &self.payloads.internals);
+        // The internals' extra bytes are the host objects' external bytes,
+        // set at allocation and by `set_host_object_bytes` alone.
+        let internals = &self.payloads.internals;
+        let external: usize = internals
+            .live_indices()
+            .map(|index| super::arena::Record::extra_bytes(internals.get(index)))
+            .sum();
+        assert_eq!(
+            external,
+            internals.extra_bytes(),
+            "gc verify: the external bytes disagree with the live host objects"
+        );
         self.code.verify();
         self.regexps.verify();
         self.ics.verify_free();

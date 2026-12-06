@@ -133,7 +133,17 @@ impl<'a> Compiler<'a> {
         prototype: Option<ObjectId>,
         data: alloc::rc::Rc<dyn core::any::Any>,
     ) -> Result<ObjectId, HeapError> {
-        crate::embed::host_object(self.heap, prototype, data)
+        crate::embed::host_object(self.heap, prototype, data, 0)
+    }
+
+    /// [`NativeCx::new_host_object_sized`](crate::NativeCx::new_host_object_sized).
+    pub fn new_host_object_sized(
+        &mut self,
+        prototype: Option<ObjectId>,
+        data: alloc::rc::Rc<dyn core::any::Any>,
+        bytes: usize,
+    ) -> Result<ObjectId, HeapError> {
+        crate::embed::host_object(self.heap, prototype, data, bytes)
     }
 
     /// Holds `value` for the embedder until released (the heap's handle

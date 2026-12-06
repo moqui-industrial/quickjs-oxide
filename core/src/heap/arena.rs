@@ -238,6 +238,11 @@ impl<T: Record> Arena<T> {
         self.extra = self.extra - old + new;
     }
 
+    /// The live records' extra bytes.
+    pub fn extra_bytes(&self) -> usize {
+        self.extra
+    }
+
     pub fn live_count(&self) -> usize {
         self.live_count
     }

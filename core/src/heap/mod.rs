@@ -465,7 +465,9 @@ impl Heap {
     /// An object of a kind with internal slots: an [`Internal`] record holding
     /// `slots` (rooted for the call) and `data`, with room for `slot_capacity`
     /// named properties. `extra_flags` adds `CALLABLE` and `CONSTRUCTOR` for
-    /// the callable kinds.
+    /// the callable kinds. A host datum's external bytes are charged with the
+    /// record, so the safepoint collects for them and checks them against
+    /// the cap.
     #[allow(clippy::too_many_arguments)]
     pub fn alloc_internal(
         &mut self,
@@ -481,12 +483,16 @@ impl Heap {
         let mut keep = Vec::with_capacity(slots.len() + 1);
         keep.push(prototype.map_or(Value::UNDEFINED, Value::object));
         keep.extend_from_slice(slots);
+        let external = match data {
+            InternalData::HostData { bytes, .. } => bytes,
+            _ => 0,
+        };
         let need = Need {
             objects: 1,
             shapes: 1,
             internals: 1,
             values: [slot_capacity, 0],
-            extra: slots.len() * 8,
+            extra: slots.len() * 8 + external,
             ..Need::default()
         };
         self.safepoint(&need, &keep)?;
@@ -524,6 +530,64 @@ impl Heap {
         let header = self.objects.get(object.0);
         debug_assert!(header.kind.has_internal(), "{:?}", header.kind);
         self.payloads.internals.get_mut(header.payload)
+    }
+
+    // ---- external bytes ----
+
+    /// Bytes the embedder declared its host objects hold outside the heap
+    /// (a tensor's storage, a native buffer): the sum of the live host
+    /// objects' external bytes. They are part of [`Heap::bytes`] and
+    /// [`Heap::used_bytes`], so they count toward the cap and the budget, and
+    /// a new or grown datum's are charged to the trigger. A collected
+    /// object's bytes leave the sum when it is swept.
+    pub fn external_bytes(&self) -> usize {
+        self.payloads.internals.extra_bytes()
+    }
+
+    /// `OutOfMemory` unless `more` external bytes keep the total within
+    /// `isize::MAX`, so no byte count the trigger and the cap add can wrap,
+    /// whatever size an embedder declares.
+    pub(crate) fn external_room(&self, more: usize) -> Result<(), HeapError> {
+        if more > (isize::MAX as usize).saturating_sub(self.external_bytes()) {
+            return Err(HeapError::OutOfMemory);
+        }
+        Ok(())
+    }
+
+    /// The external bytes of a host object; `None` for any other object, a
+    /// host exotic object included.
+    pub fn host_object_bytes(&self, object: ObjectId) -> Option<usize> {
+        if self.internal_tag(object) != InternalTag::HostData {
+            return None;
+        }
+        match self.internal(object).data {
+            InternalData::HostData { bytes, .. } => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Sets the external bytes of a host object; `false`, changing nothing,
+    /// for any other object. Growth is charged to the trigger at a
+    /// safepoint (which may collect; `object` survives it) and checked
+    /// against the cap: past it, after a collection, the call fails with
+    /// `OutOfMemory` and the size is unchanged.
+    pub fn set_host_object_bytes(
+        &mut self,
+        object: ObjectId,
+        bytes: usize,
+    ) -> Result<bool, HeapError> {
+        let Some(old) = self.host_object_bytes(object) else {
+            return Ok(false);
+        };
+        if bytes > old {
+            self.external_room(bytes - old)?;
+            self.charge(bytes - old, &[Value::object(object)])?;
+        }
+        if let InternalData::HostData { bytes: held, .. } = &mut self.internal_mut(object).data {
+            *held = bytes;
+        }
+        self.payloads.internals.adjust_extra(old, bytes);
+        Ok(true)
     }
 
     /// The tag of a [`ObjectKind::Builtin`] object, or `None` for any other.

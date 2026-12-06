@@ -3025,3 +3025,88 @@ fn a_propertys_host_datum_is_read_with_no_handle() {
         .unwrap();
     assert_eq!(*seen.borrow(), [Some("datum".to_string()), None, None]);
 }
+
+/// A host object that declares the bytes it holds outside the heap: a
+/// script that drops them collects as it goes; one that keeps them past the
+/// cap catches the out-of-memory error JavaScript allocation raises; the
+/// bytes leave `external_bytes` when the objects are collected; a resize
+/// changes them in place.
+#[test]
+#[cfg_attr(
+    feature = "gc-stress",
+    ignore = "a collection at every allocation makes filling 32 MiB take minutes"
+)]
+fn sized_host_objects_count_toward_the_trigger_and_the_cap() {
+    const MIB: usize = 1 << 20;
+    let runtime = Runtime::with_options(RuntimeOptions {
+        heap: HeapLimits {
+            max_bytes: 32 * MIB,
+        },
+        ..RuntimeOptions::default()
+    });
+    let context = runtime.context();
+    let global = context.global_object().unwrap();
+    context
+        .define_function(&global, "tensor", 1, |scope: &mut Scope<'_>| {
+            let mib = scope_number(scope.arg(0)) as usize;
+            let tensor = scope.new_host_object_sized(vec![0_u8; 16], None, mib * MIB)?;
+            Ok(Value::Object(tensor))
+        })
+        .unwrap();
+    context
+        .define_function(&global, "resize", 2, |scope: &mut Scope<'_>| {
+            let Value::Object(tensor) = scope.arg(0) else {
+                return Err(scope.throw_error(NativeErrorKind::Type, "not an object"));
+            };
+            let mib = scope_number(scope.arg(1)) as usize;
+            Ok(Value::Bool(scope.set_host_object_size(&tensor, mib * MIB)?))
+        })
+        .unwrap();
+    let before = runtime.gc_stats().unwrap().collections;
+    // 1 GiB declared, a mebibyte at a time, none of it kept.
+    context
+        .eval("for (let i = 0; i < 1024; i++) tensor(1);")
+        .unwrap();
+    assert!(runtime.gc_stats().unwrap().collections - before >= 32);
+    assert!(runtime.external_bytes().unwrap() <= 32 * MIB);
+    assert_eq!(
+        text(
+            &context
+                .eval(
+                    "var keep = []; \
+                     try { for (;;) keep.push(tensor(1)); } catch (e) { String(e) }"
+                )
+                .unwrap()
+        ),
+        "InternalError: out of memory"
+    );
+    let kept = scope_number(context.eval("keep.length").unwrap()) as usize;
+    assert!((16..32).contains(&kept), "{kept} MiB kept");
+    assert_eq!(runtime.external_bytes().unwrap(), kept * MIB);
+    assert_eq!(runtime.memory_report().unwrap().external_bytes, kept * MIB);
+    // Growing one past the cap throws the same error and changes nothing.
+    assert_eq!(
+        text(
+            &context
+                .eval("try { resize(keep[0], 64) } catch (e) { String(e) }")
+                .unwrap()
+        ),
+        "InternalError: out of memory"
+    );
+    assert_eq!(runtime.external_bytes().unwrap(), kept * MIB);
+    assert_eq!(
+        context.eval("resize(keep[0], 0) && resize({}, 1)").unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(runtime.external_bytes().unwrap(), (kept - 1) * MIB);
+    let first = match context.eval("keep[1]").unwrap() {
+        Value::Object(object) => object,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(context.host_object_size(&first).unwrap(), Some(MIB));
+    assert_eq!(context.host_object_size(&global).unwrap(), None);
+    drop(first);
+    context.eval("keep = null;").unwrap();
+    runtime.run_gc().unwrap();
+    assert_eq!(runtime.external_bytes().unwrap(), 0);
+}

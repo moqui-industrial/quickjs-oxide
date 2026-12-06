@@ -147,7 +147,10 @@ the higher-ranked signature. The `Scope` reads the call (`this`, `arg`,
 `host_data::<T>(&object)` returns it as an `Rc<T>`, or `None` for an
 ordinary object or a value of another type. The value is shared: mutation
 goes through a `Cell` or `RefCell` inside it. It drops when the object is
-collected. A host object prints as `Object` and is `[object Object]` to
+collected. `new_host_object_sized(value, prototype, bytes)` declares the
+bytes the value holds outside the heap; they count toward the collector's
+trigger and the heap cap (`OutOfMemory` past it), `set_host_object_size`
+changes them, and `Runtime::external_bytes()` gives the total. A host object prints as `Object` and is `[object Object]` to
 `Object.prototype.toString` unless its prototype defines
 `Symbol.toStringTag`.
 

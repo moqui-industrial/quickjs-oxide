@@ -58,6 +58,53 @@ fn image_relocates_literals_onto_a_fresh_host_and_runs_jobs() {
 }
 
 #[test]
+fn image_preserves_interleaved_class_static_blocks_and_field_closures() {
+    let source = br#"
+        const log = [];
+        let outer = 10;
+        class C {
+            static { log.push("s1"); }
+            static f = () => (log.push("f"), outer + 32);
+            static { log.push("s2:" + C.f()); outer += 5; }
+            static g = function(k) { log.push("g"); return k + outer; };
+            static Inner = class {
+                static { log.push("is"); }
+                static h = () => 7;
+            };
+        }
+        globalThis.res = C.f() + C.g(1) + C.Inner.h();
+        globalThis.trace = log.join(",");
+    "#;
+    let image = compile_script_image(source, "static_blocks.js").unwrap();
+    assert_eq!(
+        image,
+        compile_script_image(source, "static_blocks.js").unwrap()
+    );
+
+    let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
+    let script = ScriptImage::decode(&image)
+        .unwrap()
+        .instantiate(&mut runtime)
+        .unwrap();
+    runtime.run_script(script).unwrap();
+    let cx = &mut runtime.native_cx();
+    let global = cx.global_object();
+    let receiver = Value::object(global);
+    let res_key = cx.heap_mut().property_key("res").unwrap();
+    // C.f() in s2 = 42, then outer=15 -> C.f()=47, C.g(1)=16, C.Inner.h()=7 -> 70
+    assert_eq!(
+        cx.get(global, res_key, receiver).unwrap().as_int32(),
+        Some(70)
+    );
+    let trace_key = cx.heap_mut().property_key("trace").unwrap();
+    let trace = cx.get(global, trace_key, receiver).unwrap();
+    assert_eq!(
+        cx.heap().string_text(trace.as_string().unwrap()),
+        "s1,f,s2:42,is,f,g"
+    );
+}
+
+#[test]
 fn rejects_corrupt_or_incompatible_images_before_publication() {
     let image = compile_script_image(b"globalThis.flag = 1;", "bundle.js").unwrap();
     let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
@@ -676,7 +723,9 @@ mod firmware {
                         assert!(firmware);
                         assert!(image.metadata.as_ptr_range().contains(&bytes.as_ptr()));
                     }
-                    StringRepr::OneByte(Latin1::Owned(_)) => assert!(!firmware),
+                    StringRepr::OneByte(Latin1::Owned(_) | Latin1::Inline { .. }) => {
+                        assert!(!firmware)
+                    }
                     _ => panic!("Latin-1 text"),
                 }
             }
@@ -743,4 +792,25 @@ mod firmware {
             size_of_val(image.instructions)
         );
     }
+}
+
+#[test]
+fn constant_join_and_dynamic_back_edge_survive_image_round_trip() {
+    let source = br#"
+        function f(p, n) {
+            let x;
+            if (p) x = 20; else x = 20;
+            let y = x + 22;
+            while (n-- > 0) y += 1;
+            return y;
+        }
+        f(true, 0) + f(false, 2)
+    "#;
+    let image = compile_script_image(source, "join.js").unwrap();
+    let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
+    let script = ScriptImage::decode(&image)
+        .unwrap()
+        .instantiate(&mut runtime)
+        .unwrap();
+    assert_eq!(runtime.run_script(script).unwrap().as_int32(), Some(86));
 }

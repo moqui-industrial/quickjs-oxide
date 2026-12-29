@@ -28,8 +28,8 @@ oracle.
 ## Language conformance
 
 <!-- current-test262-metrics:start -->
-- 82,359 of the 84,503 Test262 variants in QuickJS 2026-06-04's scope, with the fork's features, pass (97.463%).
-- 1,929 executed variants fail, and 215 variants in that scope are not yet run.
+- 82,363 of the 84,503 Test262 variants in QuickJS 2026-06-04's scope, with the fork's features, pass (97.468%).
+- 1,925 executed variants fail, and 215 variants in that scope are not yet run.
 <!-- current-test262-metrics:end -->
 
 Of the 1,913 failing variants, 1,870 fail by decision: they are in the

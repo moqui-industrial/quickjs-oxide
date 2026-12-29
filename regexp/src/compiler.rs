@@ -19,12 +19,64 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-mod search;
+pub(crate) mod search;
 pub(super) use search::SearchPlan;
 
 const INFINITE_REPETITION: u32 = i32::MAX as u32;
 const MAX_CODE_POINT: u32 = 0x10_ffff;
 const MAX_GROUP_NESTING: usize = 256;
+
+fn range_contains_slice(ranges: &[CharacterRange], character: u32) -> bool {
+    let candidate = ranges.partition_point(|range| range.start <= character);
+    candidate
+        .checked_sub(1)
+        .and_then(|index| ranges.get(index))
+        .is_some_and(|range| character <= range.end)
+}
+
+/// Exact 256-bit Latin-1 membership bitmap after canonicalization.
+pub(crate) fn latin1_class_bitmap(
+    ranges: &[CharacterRange],
+    inverted: bool,
+    ignore_case: bool,
+    unicode: bool,
+) -> [u64; 4] {
+    let mut bits = [0u64; 4];
+    if !ignore_case {
+        for range in ranges {
+            if range.start >= 256 {
+                continue;
+            }
+            let start = range.start;
+            let end = range.end.min(255);
+            let mut word = (start / 64) as usize;
+            let end_word = (end / 64) as usize;
+            while word <= end_word {
+                let lo = if word == (start / 64) as usize {
+                    start % 64
+                } else {
+                    0
+                };
+                let hi = if word == end_word { end % 64 } else { 63 };
+                bits[word] |= (u64::MAX << lo) & (u64::MAX >> (63 - hi));
+                word += 1;
+            }
+        }
+        if inverted {
+            for word in &mut bits {
+                *word = !*word;
+            }
+        }
+        return bits;
+    }
+    for c in 0u32..256u32 {
+        let canon = crate::unicode::case::regexp_canonicalize(c, unicode);
+        if range_contains_slice(ranges, canon) != inverted {
+            bits[(c >> 6) as usize] |= 1u64 << (c & 63);
+        }
+    }
+    bits
+}
 
 /// ASCII membership after canonicalization. Only ASCII letter case changes
 /// for ASCII input; construct range masks once instead of folding 128 units.
@@ -78,6 +130,9 @@ struct Program {
     capture_count: u8,
     register_count: u8,
     instructions: Box<[Instruction]>,
+    fast: Option<crate::fast::FastProgram>,
+    dfa: Option<Box<crate::dfa::Latin1Dfa>>,
+    onepass: Option<Box<crate::onepass::OnePassDfa>>,
     search: SearchPlan,
     /// Capture names aligned to captures 1..N. Capture zero is deliberately
     /// absent. `None` for the whole field means the pattern has no named
@@ -98,16 +153,23 @@ impl CompiledRegExp {
             capture_count,
             register_count,
             instructions: instructions.into_boxed_slice(),
+            fast: None,
+            dfa: None,
+            onepass: None,
             search: SearchPlan::default(),
             group_names: None,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_compiled_parts(
         flags: RegExpFlags,
         capture_count: u8,
         register_count: u8,
         instructions: Vec<Instruction>,
+        fast: Option<crate::fast::FastProgram>,
+        dfa: Option<Box<crate::dfa::Latin1Dfa>>,
+        onepass: Option<Box<crate::onepass::OnePassDfa>>,
         group_names: Option<Box<[Option<GroupName>]>>,
         search: SearchPlan,
     ) -> Result<Self, CompileError> {
@@ -120,6 +182,9 @@ impl CompiledRegExp {
             capture_count,
             register_count,
             instructions: instructions.into_boxed_slice(),
+            fast,
+            dfa,
+            onepass,
             search,
             group_names,
         });
@@ -153,8 +218,47 @@ impl CompiledRegExp {
         &self.0.instructions
     }
 
+    pub(super) const fn fast(&self) -> Option<&crate::fast::FastProgram> {
+        self.0.fast.as_ref()
+    }
+
+    pub(super) fn dfa(&self) -> Option<&crate::dfa::Latin1Dfa> {
+        self.0.dfa.as_deref()
+    }
+
+    pub(super) fn onepass(&self) -> Option<&crate::onepass::OnePassDfa> {
+        self.0.onepass.as_deref()
+    }
+
+    /// When this program is a plain case-sensitive unanchored non-sticky
+    /// Latin-1 literal (without word-boundary assertions), returns its exact
+    /// byte slice for direct streaming search.
+    #[inline]
+    #[must_use]
+    pub fn exact_literal_latin1_unanchored(&self) -> Option<&[u8]> {
+        if self.0.flags.contains(RegExpFlags::STICKY) || self.0.search.anchored {
+            return None;
+        }
+        match &self.0.search.fast_plan {
+            search::FastPlan::Literal(lit)
+                if !lit.ignore_case_ascii && !lit.word_start && !lit.word_end =>
+            {
+                lit.bytes.as_deref()
+            }
+            _ => None,
+        }
+    }
+
     pub(super) const fn search(&self) -> &SearchPlan {
         &self.0.search
+    }
+
+    #[must_use]
+    pub const fn has_backref(&self) -> bool {
+        match &self.0.fast {
+            Some(fast) => fast.has_backref,
+            None => true,
+        }
     }
 
     /// Names aligned to captures 1..N, or `None` when this program has no
@@ -198,6 +302,21 @@ impl CompiledRegExp {
                         .sum::<usize>()
             })
             + self.0.search.owned_bytes()
+            + self
+                .0
+                .fast
+                .as_ref()
+                .map_or(0, crate::fast::FastProgram::owned_bytes)
+            + self
+                .0
+                .dfa
+                .as_deref()
+                .map_or(0, crate::dfa::Latin1Dfa::owned_bytes)
+            + self
+                .0
+                .onepass
+                .as_deref()
+                .map_or(0, crate::onepass::OnePassDfa::owned_bytes)
     }
 }
 
@@ -300,17 +419,17 @@ impl core::fmt::Display for CompileError {
 impl core::error::Error for CompileError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Expression {
-    alternatives: Vec<Sequence>,
+pub(crate) struct Expression {
+    pub(crate) alternatives: Vec<Sequence>,
 }
 
-type Sequence = Vec<Term>;
+pub(crate) type Sequence = Vec<Term>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Term {
-    atom: Atom,
-    quantifier: Option<Quantifier>,
-    position: usize,
+pub(crate) struct Term {
+    pub(crate) atom: Atom,
+    pub(crate) quantifier: Option<Quantifier>,
+    pub(crate) position: usize,
 }
 
 const MODIFIER_IGNORE_CASE: u8 = 1 << 0;
@@ -318,14 +437,14 @@ const MODIFIER_MULTILINE: u8 = 1 << 1;
 const MODIFIER_DOT_ALL: u8 = 1 << 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ModifierState {
-    ignore_case: bool,
-    multiline: bool,
-    dot_all: bool,
+pub(crate) struct ModifierState {
+    pub(crate) ignore_case: bool,
+    pub(crate) multiline: bool,
+    pub(crate) dot_all: bool,
 }
 
 impl ModifierState {
-    fn from_flags(flags: RegExpFlags) -> Self {
+    pub(crate) fn from_flags(flags: RegExpFlags) -> Self {
         Self {
             ignore_case: flags.contains(RegExpFlags::IGNORE_CASE),
             multiline: flags.contains(RegExpFlags::MULTILINE),
@@ -358,7 +477,7 @@ fn update_modifier(mut value: bool, add_mask: u8, remove_mask: u8, modifier: u8)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Atom {
+pub(crate) enum Atom {
     Literal(u32),
     Dot,
     LineStart,
@@ -405,7 +524,7 @@ impl Atom {
         )
     }
 
-    fn can_match_empty(&self) -> bool {
+    pub(crate) fn can_match_empty(&self) -> bool {
         match self {
             Self::LineStart | Self::LineEnd | Self::WordBoundary { .. } => true,
             Self::BackReference { .. } => true,
@@ -416,7 +535,7 @@ impl Atom {
         }
     }
 
-    fn capture_range(&self) -> Option<(u8, u8)> {
+    pub(crate) fn capture_range(&self) -> Option<(u8, u8)> {
         match self {
             Self::Group {
                 capture,
@@ -466,21 +585,21 @@ impl Expression {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Quantifier {
-    minimum: u32,
-    maximum: Option<u32>,
-    greedy: bool,
+pub(crate) struct Quantifier {
+    pub(crate) minimum: u32,
+    pub(crate) maximum: Option<u32>,
+    pub(crate) greedy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CharacterClass {
-    ranges: Vec<CharacterRange>,
+pub(crate) struct CharacterClass {
+    pub(crate) ranges: Vec<CharacterRange>,
     /// Multi-code-point and empty members of a Unicode Sets class. One-code-
     /// point members are canonicalized into `ranges`, matching QuickJS's
     /// `REStringList` representation and keeping the executor's fast range
     /// path intact.
-    strings: Vec<Box<[u32]>>,
-    inverted: bool,
+    pub(crate) strings: Vec<Box<[u32]>>,
+    pub(crate) inverted: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1872,7 +1991,6 @@ impl CodeBuilder {
         self.compile_expression(expression, false)?;
         self.emit(Instruction::SaveEnd { capture: 0 });
         self.emit(Instruction::Match);
-        mark_possessive_repeats(&mut self.instructions);
         let register_count =
             u8::try_from(self.max_registers).map_err(|_| CompileError::too_many_registers(0))?;
         Ok((self.instructions, register_count))
@@ -2178,7 +2296,6 @@ impl CodeBuilder {
                 minimum: quantifier.minimum,
                 maximum: quantifier.maximum,
                 greedy: quantifier.greedy,
-                possessive: false,
             })));
             return Ok(());
         }
@@ -2419,12 +2536,26 @@ pub(super) fn compile_units(
         flags.insert(RegExpFlags::NAMED_GROUPS);
     }
     let (instructions, register_count) = CodeBuilder::new(flags).compile(&expression)?;
+    let fast = crate::fast::compile_fast(&expression, flags);
     let search = SearchPlan::analyze(&expression, flags, capture_count == 1);
+    let dfa = if matches!(search.fast_plan, search::FastPlan::None) {
+        crate::dfa::Latin1Dfa::compile(&expression, flags)
+    } else {
+        None
+    };
+    let onepass = if (2..=16).contains(&capture_count) {
+        crate::onepass::OnePassDfa::compile(&expression, flags, capture_count)
+    } else {
+        None
+    };
     CompiledRegExp::from_compiled_parts(
         flags,
         capture_count,
         register_count,
         instructions,
+        fast,
+        dfa,
+        onepass,
         group_names,
         search,
     )
@@ -2443,7 +2574,7 @@ fn word_ranges() -> Vec<CharacterRange> {
     ]
 }
 
-fn space_ranges() -> Vec<CharacterRange> {
+pub(crate) fn space_ranges() -> Vec<CharacterRange> {
     vec![
         CharacterRange::new(0x0009, 0x000d),
         CharacterRange::new(0x0020, 0x0020),
@@ -2760,139 +2891,6 @@ fn is_low_surrogate(value: u32) -> bool {
 
 fn combine_surrogates(high: u32, low: u32) -> u32 {
     0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)
-}
-
-/// Marks a greedy class repeat possessive when the instruction that reads
-/// after it (past captures and forward jumps) reads a set disjoint from the
-/// repeat's, or the pattern ends there, or the input's end must follow: a
-/// character the repeat gave back would be one of its own, which that
-/// follower rejects, so backtracking into the repeat never finds a match.
-fn mark_possessive_repeats(instructions: &mut [Instruction]) {
-    for pc in 0..instructions.len() {
-        let Instruction::ClassRepeat(repeat) = &instructions[pc] else {
-            continue;
-        };
-        if !repeat.greedy {
-            continue;
-        }
-        let Some(own) = repeat_set(repeat) else {
-            continue;
-        };
-        if follow_is_disjoint(instructions, pc + 1, &own)
-            && let Instruction::ClassRepeat(repeat) = &mut instructions[pc]
-        {
-            repeat.possessive = true;
-        }
-    }
-}
-
-fn follow_is_disjoint(instructions: &[Instruction], mut pc: usize, own: &[CharacterRange]) -> bool {
-    // Bounded: forward jumps only, and a few steps.
-    for _ in 0..16 {
-        let Some(instruction) = instructions.get(pc) else {
-            return false;
-        };
-        match instruction {
-            Instruction::SaveStart { .. } | Instruction::SaveEnd { .. } => pc += 1,
-            Instruction::Jump { target } if *target > pc => pc = *target,
-            Instruction::Match => return true,
-            // The input's end: a repeat that gave a character back is not
-            // there.
-            Instruction::LineEnd { multiline: false } => return true,
-            Instruction::ClassRepeat(follow) if follow.minimum > 0 => {
-                return repeat_set(follow).is_some_and(|follow| ranges_disjoint(own, &follow));
-            }
-            _ => {
-                return character_set(instruction)
-                    .is_some_and(|follow| ranges_disjoint(own, &follow));
-            }
-        }
-    }
-    false
-}
-
-/// The characters a class repeat reads, sorted; `None` for a
-/// case-insensitive one, whose set is not compared.
-fn repeat_set(repeat: &super::ClassRepeat) -> Option<Vec<CharacterRange>> {
-    if repeat.ignore_case {
-        return None;
-    }
-    let ranges = normalize_ranges(repeat.ranges.to_vec());
-    Some(if repeat.inverted {
-        complement_ranges(&ranges, 0x10_ffff)
-    } else {
-        ranges
-    })
-}
-
-/// The characters a one-character instruction reads, sorted; `None` for any
-/// other instruction or a case-insensitive one.
-fn character_set(instruction: &Instruction) -> Option<Vec<CharacterRange>> {
-    const ALL: CharacterRange = CharacterRange::new(0, 0x10_ffff);
-    let set = match instruction {
-        Instruction::Char {
-            value,
-            ignore_case: false,
-        } => vec![CharacterRange::new(*value, *value)],
-        Instruction::Any => vec![ALL],
-        Instruction::Dot => complement_ranges(
-            &[
-                CharacterRange::new(0x0a, 0x0a),
-                CharacterRange::new(0x0d, 0x0d),
-                CharacterRange::new(0x2028, 0x2029),
-            ],
-            0x10_ffff,
-        ),
-        Instruction::Space { inverted } => {
-            let space = [
-                CharacterRange::new(0x09, 0x0d),
-                CharacterRange::new(0x20, 0x20),
-                CharacterRange::new(0xa0, 0xa0),
-                CharacterRange::new(0x1680, 0x1680),
-                CharacterRange::new(0x2000, 0x200a),
-                CharacterRange::new(0x2028, 0x2029),
-                CharacterRange::new(0x202f, 0x202f),
-                CharacterRange::new(0x205f, 0x205f),
-                CharacterRange::new(0x3000, 0x3000),
-                CharacterRange::new(0xfeff, 0xfeff),
-            ];
-            if *inverted {
-                complement_ranges(&space, 0x10_ffff)
-            } else {
-                space.to_vec()
-            }
-        }
-        Instruction::Range {
-            ranges,
-            inverted,
-            ignore_case: false,
-        } => {
-            let ranges = normalize_ranges(ranges.to_vec());
-            if *inverted {
-                complement_ranges(&ranges, 0x10_ffff)
-            } else {
-                ranges
-            }
-        }
-        _ => return None,
-    };
-    Some(set)
-}
-
-/// Whether two sorted sets share no character.
-fn ranges_disjoint(left: &[CharacterRange], right: &[CharacterRange]) -> bool {
-    let (mut i, mut j) = (0, 0);
-    while i < left.len() && j < right.len() {
-        let (a, b) = (left[i], right[j]);
-        if a.end < b.start {
-            i += 1;
-        } else if b.end < a.start {
-            j += 1;
-        } else {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]

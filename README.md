@@ -8,9 +8,9 @@ mark-sweep collector.
 
 <!-- current-test262-metrics:start -->
 Within the Test262 scope that QuickJS 2026-06-04 runs, with the fork's features, quickjs-oxide passes
-**82,359 of 84,503 variants (97.463%)**. QuickJS's `test262.conf`
+**82,363 of 84,503 variants (97.468%)**. QuickJS's `test262.conf`
 skips the other 17,534 of the 102,037 variants; across the full corpus the
-pass rate is 80.715%.
+pass rate is 80.719%.
 <!-- current-test262-metrics:end -->
 
 - **Zero `unsafe`.** Every crate in the workspace sets

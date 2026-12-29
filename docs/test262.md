@@ -10,21 +10,21 @@ pinned in [`compat/upstream.toml`](../compat/upstream.toml) and mirrored by
 <!-- current-test262-metrics:start -->
 Metrics are reported in this order:
 
-1. **QuickJS-scope pass:** 82,359 / 84,503 (97.463%). The denominator is
+1. **QuickJS-scope pass:** 82,363 / 84,503 (97.468%). The denominator is
    every variant the pinned QuickJS `test262.conf` runs, and those of the fork's
    features (the profile's `[fork-features]`); it excludes the
    17,534 `skipped-*` variants that QuickJS itself skips.
-2. **Full pass:** 82,359 / 102,037 (80.715%). Every frozen Test262 variant is in
+2. **Full pass:** 82,363 / 102,037 (80.719%). Every frozen Test262 variant is in
    the denominator.
 3. **Eligible coverage:** 84,288 / 102,037 (82.605%). This measures how much of
    the full vector the current profile admits to execution.
-4. **Runnable pass quality:** 82,359 / 84,288 (97.711%). This diagnoses
+4. **Runnable pass quality:** 82,363 / 84,288 (97.716%). This diagnoses
    admitted behavior and complements the coverage metrics above.
 
 The frozen outcome summary is:
 
 ```text
-fail-async=16 fail-async-done-count=53 fail-parse=324 fail-runtime=1536 pass=82359 skipped-config-exclude=6700 skipped-feature=10834 unsupported-module=128 unsupported-negative-provenance=87
+fail-async=16 fail-async-done-count=53 fail-parse=324 fail-runtime=1532 pass=82363 skipped-config-exclude=6700 skipped-feature=10834 unsupported-module=128 unsupported-negative-provenance=87
 ```
 <!-- current-test262-metrics:end -->
 

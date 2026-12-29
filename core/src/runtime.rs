@@ -299,10 +299,13 @@ pub struct Realm {
     pub(crate) brand: SymbolId,
     /// `%RegExp.prototype%`'s flag accessors as installed, for the `flags`
     /// getter's fast path.
-    pub(crate) regexp_flags: core::cell::Cell<Option<crate::builtins::RegExpFlagCache>>,
-    /// The shape `regexp_flags` holds for, read alone where a fast path
-    /// first checks it.
-    pub(crate) regexp_flags_shape: core::cell::Cell<Option<crate::value::ShapeId>>,
+    pub(crate) regexp_flags: core::cell::OnceCell<crate::builtins::RegExpFlagCache>,
+    /// The same for the shapes the prototype took since (a freeze, a property
+    /// added), as long as the accessors stay the intrinsic ones.
+    pub(crate) regexp_flags_later: [core::cell::OnceCell<Box<crate::builtins::RegExpFlagCache>>; 4],
+    /// The shape of a fresh `%RegExp%` instance (only `lastIndex`) and the
+    /// slot of `lastIndex`.
+    pub(crate) regexp_instance_shape: core::cell::Cell<Option<(crate::value::ShapeId, u32)>>,
 }
 
 impl Realm {
@@ -581,8 +584,9 @@ impl Runtime {
             names,
             symbols,
             brand,
-            regexp_flags: core::cell::Cell::new(None),
-            regexp_flags_shape: core::cell::Cell::new(None),
+            regexp_flags: core::cell::OnceCell::new(),
+            regexp_flags_later: Default::default(),
+            regexp_instance_shape: core::cell::Cell::new(None),
         };
         let mut services = Services::default();
         if let Some(mut hooks) = hooks {

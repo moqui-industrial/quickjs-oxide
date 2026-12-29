@@ -90,6 +90,26 @@ fn a_text_counts_to_the_heap_cap_while_a_built_in_builds_it() {
             "'1,2,3'.replaceAll(',', part)",
             "'1,2,3,4,5,6,7,8,9,10'.replaceAll(',', part)",
         ),
+        // The paths of an unmodified expression, which match before they build.
+        (
+            "'1,2,3'.replace(/\\d/g, part)",
+            "'1,2,3,4,5,6,7,8,9'.replace(/\\d/g, part)",
+        ),
+        (
+            "part.replace(/(x)/g, '$1$1')",
+            "part.replace(/(x)/g, '$1$1$1$1$1$1$1$1$1')",
+        ),
+        (
+            "'\u{20ac}\u{20ac}'.replace(/\u{20ac}/g, part)",
+            "'\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{e9}'.replace(/\u{20ac}/g, part)",
+        ),
+        ("part.slice(0, 1000).match(/x/g)", "part.match(/x/g)"),
+        ("part.slice(0, 1000).split(/x/)", "part.split(/x/)"),
+        ("part.slice(0, 1000).split(/(x)/)", "part.split(/(x)/)"),
+        (
+            "part.slice(0, 1000).replace(/x/g, () => 'y')",
+            "part.replace(/x/g, () => 'y')",
+        ),
     ] {
         assert!(context.eval(&format!("({fits}).length")).is_ok(), "{fits}");
         assert_eq!(

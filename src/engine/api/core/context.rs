@@ -43,45 +43,6 @@ impl Default for EvalOptions {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FunctionBytecodeRef {
     function: ObjectRef,
-    /// The front end's stack code, which the front end's tests inspect.
-    #[cfg(test)]
-    pub(crate) stack: StackCode,
-}
-
-/// A function of a compiled script's stack code: the script's unlinked tree
-/// and the child-constant path from its root.
-#[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct StackCode {
-    pub(crate) root: std::rc::Rc<crate::engine::code::function::UnlinkedFunction>,
-    pub(crate) path: Vec<usize>,
-}
-
-#[cfg(test)]
-impl StackCode {
-    pub(crate) fn function(&self) -> &crate::engine::code::function::UnlinkedFunction {
-        self.path.iter().fold(&self.root, |function, index| {
-            function.constants()[*index]
-                .as_child()
-                .expect("a child-function constant")
-        })
-    }
-}
-
-#[cfg(test)]
-impl std::fmt::Debug for StackCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StackCode")
-            .field("path", &self.path)
-            .finish()
-    }
-}
-
-#[cfg(test)]
-impl PartialEq for StackCode {
-    fn eq(&self, other: &Self) -> bool {
-        std::rc::Rc::ptr_eq(&self.root, &other.root) && self.path == other.path
-    }
 }
 
 /// A compiled module, run by `Context::execute_module`.
@@ -113,49 +74,12 @@ pub struct Context {
 }
 
 impl FunctionBytecodeRef {
-    pub(crate) fn new(
-        function: ObjectRef,
-        #[cfg(test)] source: &[u8],
-        #[cfg(test)] filename: &str,
-        #[cfg(test)] debug_info: crate::engine::code::debug::DebugInfoMode,
-    ) -> Self {
-        FunctionBytecodeRef {
-            function,
-            #[cfg(test)]
-            stack: StackCode {
-                root: std::rc::Rc::new(
-                    crate::engine::compiler::compile_unlinked_script_bytes_with_filename(
-                        source, filename, debug_info,
-                    )
-                    .expect("the script compiled once"),
-                ),
-                path: Vec::new(),
-            },
-        }
+    pub(crate) fn new(function: ObjectRef) -> Self {
+        FunctionBytecodeRef { function }
     }
 
     pub(crate) fn function(&self) -> &ObjectRef {
         &self.function
-    }
-
-    /// A script loaded from a code image, which has no stack code: the front
-    /// end's tests see an empty script's.
-    pub(crate) fn loaded(function: ObjectRef) -> Self {
-        FunctionBytecodeRef {
-            function,
-            #[cfg(test)]
-            stack: StackCode {
-                root: std::rc::Rc::new(
-                    crate::engine::compiler::compile_unlinked_script_bytes_with_filename(
-                        b"",
-                        "<image>",
-                        crate::engine::code::debug::DebugInfoMode::Full,
-                    )
-                    .expect("an empty script compiles"),
-                ),
-                path: Vec::new(),
-            },
-        }
     }
 }
 

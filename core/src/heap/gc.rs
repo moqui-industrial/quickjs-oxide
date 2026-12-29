@@ -736,14 +736,6 @@ impl Heap {
         {
             self.strings.mark(id.0);
         }
-        for &id in self
-            .unit_strings
-            .iter()
-            .flat_map(|table| table.iter())
-            .flatten()
-        {
-            self.strings.mark(id.0);
-        }
         // Units published but not yet instantiated.
         for position in 0..self.code.pinned().len() {
             let index = self.code.pinned()[position];
@@ -756,7 +748,8 @@ impl Heap {
         shapes.extend(self.closure_shapes.iter().flatten());
         shapes.extend(self.pending_closure_shapes.iter().flatten());
         shapes.extend(self.arguments_shapes.iter().flatten());
-        shapes.extend(self.regexp_instance_shape.map(|(shape, _)| shape));
+        shapes.extend(self.regexp_shapes.iter().flatten());
+        shapes.extend_from_slice(&self.regexp_proto_shapes);
         self.mark_shapes(&mut shapes, &mut stack);
         self.gc.shape_stack = shapes;
         self.cells.mark(STATIC_CELL.0);
@@ -947,6 +940,17 @@ impl Heap {
                 stack.extend(unit.atoms().iter().map(|&atom| Value::string(atom)));
             }
             push_heap_values(stack, self.values.slice(record.constants));
+            if self.regexps.has_bytecode_literals()
+                && let Some(count) = self.regexps.bytecode_entries(index).map(<[_]>::len)
+            {
+                for i in 0..count {
+                    let program = self.regexps.bytecode_entries(index).unwrap()[i].1;
+                    if let Some(rec) = self.regexps.mark(program) {
+                        stack.push(Value::string(rec.source));
+                        stack.push(Value::string(rec.flags));
+                    }
+                }
+            }
             let children = &self.values.slice(record.children)[..record.child_count as usize];
             pending.extend(
                 children
@@ -1132,9 +1136,11 @@ impl Heap {
             values.release(header.slots());
             values.release(header.elements());
         });
-        freed += self.payloads.bytecode.sweep_in(room, |_, bytecode| {
+        let regexps = &mut self.regexps;
+        freed += self.payloads.bytecode.sweep_in(room, |id, bytecode| {
             values.release(bytecode.constants);
             values.release(bytecode.children);
+            regexps.release_bytecode(id);
         });
         values.finish_sweep_in(room);
         freed += self.payloads.functions.sweep_in(room, |_, _| {});
@@ -1156,7 +1162,8 @@ impl Heap {
         }
         self.ics.trim();
         self.regexps.sweep(room);
-        let (rope_bytes, atoms) = (&self.rope_bytes, &mut self.atoms);
+        let (rope_bytes, atoms, ascii_atoms) =
+            (&self.rope_bytes, &mut self.atoms, &mut self.ascii_atoms);
         freed += self.strings.arena_mut().sweep_in(room, |index, record| {
             // Flat strings only contribute their owned bytes to the arena.
             if record.born_rope {
@@ -1165,7 +1172,15 @@ impl Heap {
                     .set(self.deferred_ropes.get() - record.deferred_bytes());
             }
             if record.is_atom {
-                atoms.remove(record.repr().content_hash(), crate::value::StringId(index));
+                let repr = record.repr();
+                if let super::string::StringRepr::OneByte(bytes) = repr
+                    && bytes.len() == 1
+                    && bytes[0] < 128
+                    && ascii_atoms[bytes[0] as usize] == index
+                {
+                    ascii_atoms[bytes[0] as usize] = NONE;
+                }
+                atoms.remove(repr.content_hash(), crate::value::StringId(index));
             }
         });
         freed += self.symbols.sweep_in(room, |_, _| {});

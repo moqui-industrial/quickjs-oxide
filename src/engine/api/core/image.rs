@@ -72,7 +72,7 @@ impl View<'_> {
 
     pub(crate) fn load_image(&mut self, image: &CodeImage) -> JsResult<FunctionBytecodeRef> {
         let function = self.core.load_image(&image.0).map_err(load_error)?;
-        Ok(FunctionBytecodeRef::loaded(self.lift_object(function)))
+        Ok(FunctionBytecodeRef::new(self.lift_object(function)))
     }
 }
 

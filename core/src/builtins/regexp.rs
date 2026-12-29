@@ -11,13 +11,13 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use oxide_regexp::{ExecError, RegExpFlags, RegExpMatch};
+use oxide_regexp::{CompiledRegExp, ExecError, RegExpFlags, ScratchLease};
 
 use super::joined::{Growth, Joined, building, list_entry, within_bounds};
-use super::string::{substitution, substring_value};
+use super::string::{MAX_STRING, substitution, substring_value};
 use super::{
-    Native, accessor, install_constructor, link_constructor, methods, plain_object, string_units,
-    symbol_method, to_string_id, to_string_tag,
+    Native, accessor, install_constructor, link_constructor, methods, plain_object,
+    string_latin1_slice, string_units, symbol_method, to_string_id, to_string_tag,
 };
 use crate::heap::HeapError;
 use crate::heap::object::{InternalTag, ObjectKind};
@@ -375,8 +375,11 @@ pub(super) fn source(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     string_units(cx, &text)
 }
 
-/// `%RegExp.prototype%`'s eight flag accessors as installed: its shape,
-/// each accessor's slot and getter, and the keys.
+/// `%RegExp.prototype%`'s flag accessors, `exec`, and protocol methods as
+/// installed: its non-dictionary shape (rooted in `heap.regexp_shapes[2]`, or
+/// `ShapeId(NONE)` if `%RegExp.prototype%` started as a dictionary), each
+/// accessor's slot and getter (rooted in `heap.roots.fixed` when non-dictionary
+/// so GC can never recycle their `ObjectId`s), and the keys.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RegExpFlagCache {
     shape: crate::value::ShapeId,
@@ -386,9 +389,66 @@ pub(crate) struct RegExpFlagCache {
     /// `exec`'s slot and the intrinsic `exec`.
     exec_slot: u32,
     exec: ObjectId,
-    /// The slots of `@@match`, `@@matchAll`, `@@replace`, `@@search` and
-    /// `@@split`.
-    symbol_slots: [(crate::SymbolId, u32); 5],
+    /// Combined `(slot, expected_object)` table for `exec`, `flags`, and the
+    /// 8 individual flag getters for a single tight inline loop without
+    /// closure overhead.
+    pristine_slots: [(u32, ObjectId); 10],
+    /// The slots and intrinsic methods of `@@match`, `@@matchAll`,
+    /// `@@replace`, `@@search` and `@@split`.
+    symbol_slots: [(crate::SymbolId, u32, ObjectId); 5],
+}
+
+/// Well-known RegExp protocol methods indexed directly into `RegExpFlagCache::symbol_slots`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum RegExpProtocol {
+    Match = 0,
+    MatchAll = 1,
+    Replace = 2,
+    Search = 3,
+    Split = 4,
+}
+
+impl RegExpProtocol {
+    #[inline(always)]
+    fn symbol(self, symbols: &crate::runtime::WellKnown) -> crate::SymbolId {
+        match self {
+            Self::Match => symbols.match_,
+            Self::MatchAll => symbols.match_all,
+            Self::Replace => symbols.replace,
+            Self::Search => symbols.search,
+            Self::Split => symbols.split,
+        }
+    }
+}
+
+impl RegExpFlagCache {
+    #[inline(always)]
+    fn proto_is_pristine(&self, proto_slots: &[Value]) -> bool {
+        for &(slot, expected) in &self.pristine_slots {
+            if proto_slots[slot as usize] != Value::object(expected) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn is_proto_pristine(&self, heap: &crate::heap::Heap, prototype: ObjectId) -> bool {
+        heap.shape_of(prototype) == self.shape
+            && self.proto_is_pristine(heap.slots_slice(prototype))
+    }
+
+    #[inline(always)]
+    fn proto_exec_is_pristine(&self, proto_slots: &[Value]) -> bool {
+        proto_slots[self.exec_slot as usize] == Value::object(self.exec)
+    }
+
+    #[inline(always)]
+    fn is_proto_exec_pristine(&self, heap: &crate::heap::Heap, prototype: ObjectId) -> bool {
+        heap.shape_of(prototype) == self.shape
+            && self.proto_exec_is_pristine(heap.slots_slice(prototype))
+    }
 }
 
 /// Records the flag accessors once every builtin is installed.
@@ -408,6 +468,15 @@ pub(super) fn record_flag_cache(cx: &mut Cx<'_>) -> Result<(), HeapError> {
             .expect("a getter");
         keys[index] = key;
     }
+    let (flags_slot, _) = cx
+        .heap
+        .lookup_own(prototype, Names::key(cx.realm.names.flags))
+        .expect("RegExp.prototype.flags");
+    let flags_getter = cx
+        .heap
+        .get_slot(prototype, flags_slot)
+        .as_object()
+        .expect("flags getter");
     let (exec_slot, _) = cx
         .heap
         .lookup_own(prototype, Names::key(cx.realm.names.exec))
@@ -418,7 +487,7 @@ pub(super) fn record_flag_cache(cx: &mut Cx<'_>) -> Result<(), HeapError> {
         .as_object()
         .expect("exec");
     let symbols = cx.realm.symbols;
-    let mut symbol_slots = [(symbols.match_, 0); 5];
+    let mut symbol_slots = [(symbols.match_, 0, prototype); 5];
     for (index, symbol) in [
         symbols.match_,
         symbols.match_all,
@@ -433,79 +502,146 @@ pub(super) fn record_flag_cache(cx: &mut Cx<'_>) -> Result<(), HeapError> {
             .heap
             .lookup_own(prototype, WellKnown::key(symbol))
             .expect("a RegExp protocol method");
-        symbol_slots[index] = (symbol, slot);
+        let method = cx
+            .heap
+            .get_slot(prototype, slot)
+            .as_object()
+            .expect("a RegExp protocol method");
+        symbol_slots[index] = (symbol, slot, method);
     }
-    cx.realm
-        .regexp_flags_shape
-        .set(Some(cx.heap.shape_of(prototype)));
-    cx.realm.regexp_flags.set(Some(RegExpFlagCache {
-        shape: cx.heap.shape_of(prototype),
+    let mut pristine_slots = [(exec_slot, exec); 10];
+    pristine_slots[1] = (flags_slot, flags_getter);
+    for index in 0..8 {
+        pristine_slots[index + 2] = (slots[index], getters[index]);
+    }
+    // Dictionary prototypes keep the same ShapeId across mutations and slot
+    // reuse, so disable raw-slot shortcuts when `%RegExp.prototype%` starts in
+    // dictionary mode (e.g. `--low-memory` / `--lazy-builtins`). Otherwise
+    // root the shape and every cached intrinsic function so GC can never
+    // recycle their ShapeId or ObjectIds.
+    let shape = if cx.heap.is_dictionary(prototype) {
+        crate::value::ShapeId(crate::heap::object::NONE)
+    } else {
+        let shape = cx.heap.shape_of(prototype);
+        cx.heap.regexp_shapes[2] = Some(shape);
+        cx.heap.regexp_proto_shapes.push(shape);
+        for &(_, id) in &pristine_slots {
+            cx.heap.add_fixed_root(Value::object(id));
+        }
+        for &(_, _, id) in &symbol_slots {
+            cx.heap.add_fixed_root(Value::object(id));
+        }
+        shape
+    };
+    let _ = cx.realm.regexp_flags.set(RegExpFlagCache {
+        shape,
         slots,
         getters,
         keys,
         exec_slot,
         exec,
+        pristine_slots,
         symbol_slots,
-    }));
+    });
     Ok(())
 }
 
-/// Makes `%RegExp%`'s flag cache hold for the prototype's shape now, when
-/// it can ([`recorded_again`]): before a fast path compares the shape.
+/// The recorded cache that holds for `%RegExp.prototype%`'s shape now, else
+/// the one as installed, whose shape a fast path then finds to differ.
 #[inline]
-fn refresh_flag_cache(cx: &Cx<'_>) {
-    if let Some(shape) = cx.realm.regexp_flags_shape.get() {
+fn flag_cache<'r>(cx: &Cx<'r>) -> Option<&'r RegExpFlagCache> {
+    let realm = cx.realm;
+    let installed = realm.regexp_flags.get()?;
+    let shape = cx
+        .heap
+        .shape_of(realm.intrinsic(Intrinsic::RegExpPrototype));
+    if installed.shape == shape {
+        return Some(installed);
+    }
+    let later = realm.regexp_flags_later.iter().map_while(|cell| cell.get());
+    Some(
+        later
+            .map(|cache| &**cache)
+            .find(|cache| cache.shape == shape)
+            .unwrap_or(installed),
+    )
+}
+
+/// Makes a flag cache hold for the prototype's shape now, when one can
+/// ([`record_again`]): before a fast path compares the shape.
+#[inline]
+fn refresh_flag_cache(cx: &mut Cx<'_>) {
+    if let Some(cache) = flag_cache(cx) {
         let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
-        if cx.heap.shape_of(prototype) != shape {
-            recorded_again(cx);
+        if cx.heap.shape_of(prototype) != cache.shape {
+            record_again(cx);
         }
     }
 }
 
-/// The flag cache recorded again for `%RegExp.prototype%`'s shape now
-/// (a freeze, a property added since): when the eight flag properties are
-/// still accessors whose getters are the intrinsic ones, `exec` is still a
-/// data property and the five protocol methods are still data properties.
-/// Their slots move with the shape, and the fast paths compare the values
-/// (the getters, `exec`) as before. `None`, and the cache left as it was,
-/// when one of them is no longer so: the fast paths then take the generic
-/// path.
+/// Records the flag cache again for `%RegExp.prototype%`'s shape now (a
+/// freeze, a property added since): when `flags` and the eight flag
+/// properties are still accessors whose getters are the intrinsic ones,
+/// `exec` is still a data property and the five protocol methods are still
+/// data properties. Their slots move with the shape, and the fast paths
+/// compare the values (the getters, `exec`, the methods) as before. When one
+/// of them is no longer so, or the prototype changed its shape more often
+/// than the realm keeps caches for, the fast paths take the generic path.
 #[cold]
 #[inline(never)]
-fn recorded_again(cx: &Cx<'_>) -> Option<RegExpFlagCache> {
-    let cache = cx.realm.regexp_flags.get()?;
+fn record_again(cx: &mut Cx<'_>) -> Option<()> {
+    let realm = cx.realm;
+    let place = realm
+        .regexp_flags_later
+        .iter()
+        .find(|cell| cell.get().is_none())?;
+    let cache = realm.regexp_flags.get()?;
     let heap = &*cx.heap;
-    let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
-    let shape = heap.shape_of(prototype);
-    let mut slots = cache.slots;
-    for ((slot, key), getter) in slots.iter_mut().zip(cache.keys).zip(cache.getters) {
-        let (found, flags) = heap.lookup_own(prototype, key)?;
-        if !flags.has(PropertyFlags::ACCESSOR)
-            || heap.get_slot(prototype, found) != Value::object(getter)
-        {
-            return None;
-        }
-        *slot = found;
+    let prototype = realm.intrinsic(Intrinsic::RegExpPrototype);
+    // The dictionary mode keeps its shape across changes.
+    if heap.is_dictionary(prototype) {
+        return None;
     }
+    let shape = heap.shape_of(prototype);
+    let getter = |key: crate::PropertyKey, getter: ObjectId| {
+        let (slot, flags) = heap.lookup_own(prototype, key)?;
+        (flags.has(PropertyFlags::ACCESSOR)
+            && heap.get_slot(prototype, slot) == Value::object(getter))
+        .then_some(slot)
+    };
     let data = |key: crate::PropertyKey| match heap.lookup_own(prototype, key) {
         Some((slot, flags)) if !flags.has(PropertyFlags::ACCESSOR) => Some(slot),
         _ => None,
     };
-    let exec_slot = data(Names::key(cx.realm.names.exec))?;
+    let mut slots = cache.slots;
+    for (index, slot) in slots.iter_mut().enumerate() {
+        *slot = getter(cache.keys[index], cache.getters[index])?;
+    }
+    let exec_slot = data(Names::key(realm.names.exec))?;
+    let mut pristine_slots = cache.pristine_slots;
+    pristine_slots[0].0 = exec_slot;
+    pristine_slots[1].0 = getter(Names::key(realm.names.flags), pristine_slots[1].1)?;
+    for (index, &slot) in slots.iter().enumerate() {
+        pristine_slots[index + 2].0 = slot;
+    }
     let mut symbol_slots = cache.symbol_slots;
-    for (symbol, slot) in &mut symbol_slots {
+    for (symbol, slot, _) in &mut symbol_slots {
         *slot = data(WellKnown::key(*symbol))?;
     }
-    let cache = RegExpFlagCache {
+    let recorded = RegExpFlagCache {
         shape,
         slots,
+        getters: cache.getters,
+        keys: cache.keys,
         exec_slot,
+        exec: cache.exec,
+        pristine_slots,
         symbol_slots,
-        ..cache
     };
-    cx.realm.regexp_flags.set(Some(cache));
-    cx.realm.regexp_flags_shape.set(Some(shape));
-    Some(cache)
+    // The shape stays a root, so its id never names another one.
+    cx.heap.regexp_proto_shapes.push(shape);
+    let _ = place.set(alloc::boxed::Box::new(recorded));
+    Some(())
 }
 
 /// The flags of a `%RegExp%` instance whose flag accessors no one changed
@@ -514,19 +650,21 @@ fn recorded_again(cx: &Cx<'_>) -> Option<RegExpFlagCache> {
 fn pristine_flags(cx: &Cx<'_>, object: ObjectId, cache: &RegExpFlagCache) -> Option<RegExpFlags> {
     let heap = &*cx.heap;
     let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
-    if heap.object_kind(object) != ObjectKind::RegExp
-        || Some(heap.shape_of(object)) != cx.heap.regexp_instance_shape.map(|(shape, _)| shape)
+    let header = heap.header(object);
+    if header.kind != ObjectKind::RegExp
+        || Some(header.shape) != cx.realm.regexp_instance_shape.get().map(|(shape, _)| shape)
         || heap.prototype_of(object) != Some(prototype)
         || heap.shape_of(prototype) != cache.shape
     {
         return None;
     }
+    let proto_slots = heap.slots_slice(prototype);
     for index in 0..8 {
-        if heap.get_slot(prototype, cache.slots[index]) != Value::object(cache.getters[index]) {
+        if proto_slots[cache.slots[index] as usize] != Value::object(cache.getters[index]) {
             return None;
         }
     }
-    Some(cx.heap.regexps.program(heap.header(object).payload).flags())
+    Some(heap.regexps.program(header.payload).flags())
 }
 
 /// `get RegExp.prototype.flags`: each flag accessor read in order.
@@ -536,9 +674,9 @@ pub(super) fn flags(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         return Err(error::type_error(cx, "not an object"));
     };
     refresh_flag_cache(cx);
-    let cache = cx.realm.regexp_flags.get().expect("the flag cache");
+    let cache = flag_cache(cx).expect("the flag cache");
     let mut text = Vec::new();
-    if let Some(flags) = pristine_flags(cx, object, &cache) {
+    if let Some(flags) = pristine_flags(cx, object, cache) {
         for (native, letter) in FLAG_GETTERS {
             let flag = match native {
                 Native::RegExpHasIndices => RegExpFlags::HAS_INDICES,
@@ -624,10 +762,11 @@ pub(super) fn to_string(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
 /// (its only property, a writable data property).
 #[inline]
 fn last_index_slot(cx: &Cx<'_>, object: ObjectId) -> Option<u32> {
-    let (shape, slot) = cx.heap.regexp_instance_shape?;
+    let (shape, slot) = cx.realm.regexp_instance_shape.get()?;
     (cx.heap.shape_of(object) == shape).then_some(slot)
 }
 
+#[inline]
 fn last_index(cx: &mut Cx<'_>, object: ObjectId) -> Result<u64, Throw> {
     let value = match last_index_slot(cx, object) {
         Some(slot) => cx.heap.get_slot(object, slot),
@@ -644,6 +783,7 @@ fn last_index(cx: &mut Cx<'_>, object: ObjectId) -> Result<u64, Throw> {
     internal::to_length(cx, value)
 }
 
+#[inline]
 fn set_last_index(cx: &mut Cx<'_>, object: ObjectId, value: Value) -> Result<(), Throw> {
     if let Some(slot) = last_index_slot(cx, object) {
         cx.heap.set_slot(object, slot, value);
@@ -657,81 +797,257 @@ fn index_value(index: u64) -> Value {
     crate::vm::number::number(index as f64)
 }
 
-/// Runs a program on a string's own code units (one-byte strings are not
-/// widened).
-fn run(
-    cx: &mut Cx<'_>,
-    program: u32,
-    string: StringId,
-    start: usize,
-) -> Result<Option<RegExpMatch>, Throw> {
-    let heap = &*cx.heap;
-    let services = &mut *cx.host;
-    // The scratch buffers and the interrupt sources are separate fields.
-    let scratch = &services.regexp_scratch;
-    let flag = &services.interrupt;
-    let hooks = &mut services.hooks;
-    // The loop's interrupt sources, polled every 10,000 matcher steps as
-    // QuickJS's `lre_check_timeout` polls: a backtracking pattern stops at
-    // the embedder's deadline.
-    let already = heap.vm.interrupted;
-    // A match past the host's own limit of steps stops too, with an error the
-    // script may catch.
-    let mut steps = 0_u64;
-    let mut past_limit = false;
-    let interrupted = || {
-        if already || flag.load(core::sync::atomic::Ordering::Relaxed) || hooks.interrupt() {
+const NO_CAPTURE: (u32, u32) = (u32::MAX, u32::MAX);
+const INLINE_CAPTURES: usize = 16;
+
+/// Stack-allocated capture spans for up to 16 groups (128 bytes, zero heap
+/// allocation on the common path), spilling to `Vec` for > 15 capturing groups.
+enum Captures {
+    Inline {
+        len: usize,
+        slots: [(u32, u32); INLINE_CAPTURES],
+    },
+    Heap(Vec<(u32, u32)>),
+}
+
+impl Captures {
+    #[inline]
+    fn from_lease(lease: &ScratchLease<'_>) -> Self {
+        let len = lease.capture_count();
+        let (span0, raw) = lease.raw_captures();
+        let slot0 = span0.map_or(NO_CAPTURE, |range| (range.start as u32, range.end as u32));
+        if len <= INLINE_CAPTURES {
+            let mut slots = [NO_CAPTURE; INLINE_CAPTURES];
+            if len > 0 {
+                slots[0] = slot0;
+            }
+            for (index, slot) in slots.iter_mut().enumerate().take(len).skip(1) {
+                let base = index * 2;
+                if let (Some(&Some(start)), Some(&Some(end))) = (raw.get(base), raw.get(base + 1))
+                    && start <= end
+                {
+                    *slot = (start as u32, end as u32);
+                }
+            }
+            Self::Inline { len, slots }
+        } else {
+            let mut vec = Vec::with_capacity(len);
+            if len > 0 {
+                vec.push(slot0);
+            }
+            for index in 1..len {
+                let base = index * 2;
+                let pair = if let (Some(&Some(start)), Some(&Some(end))) =
+                    (raw.get(base), raw.get(base + 1))
+                    && start <= end
+                {
+                    (start as u32, end as u32)
+                } else {
+                    NO_CAPTURE
+                };
+                vec.push(pair);
+            }
+            Self::Heap(vec)
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(u32, u32)] {
+        match self {
+            Self::Inline { len, slots } => &slots[..*len],
+            Self::Heap(vec) => vec,
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<(usize, usize)> {
+        let &(start, end) = self.as_slice().get(index)?;
+        (start != u32::MAX).then_some((start as usize, end as usize))
+    }
+}
+
+/// What stops a search, asked every 10,000 matcher steps as QuickJS's
+/// `lre_check_timeout` is: the interrupt flag, the embedder's own handler
+/// (a deadline), and the host's limit of steps for one match. The scratch
+/// cache carries the countdown from one search to the next, so a loop of
+/// short searches asks by their total work.
+struct MatchPoll<'a> {
+    already: bool,
+    flag: &'a core::sync::atomic::AtomicBool,
+    hooks: core::cell::RefCell<&'a mut dyn crate::host::Host>,
+    /// [`Services::regexp_past_limit`](crate::vm::Services).
+    past_limit: &'a core::cell::Cell<bool>,
+    matches: core::cell::Cell<u32>,
+}
+
+impl MatchPoll<'_> {
+    /// The callback of one search, which counts that search's own steps.
+    #[inline]
+    fn search(&self) -> impl FnMut() -> bool + '_ {
+        let mut steps = 0_u64;
+        move || self.ask(&mut steps)
+    }
+
+    /// Between two matches of one call: a look at the interrupt flag alone
+    /// every 64 of them.
+    #[inline]
+    fn matched(&self) -> Result<(), ExecError> {
+        let matches = self.matches.get().wrapping_add(1);
+        self.matches.set(matches);
+        if matches & 63 == 0 && self.flag.load(core::sync::atomic::Ordering::Relaxed) {
+            self.past_limit.set(false);
+            return Err(ExecError::Interrupted);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask(&self, steps: &mut u64) -> bool {
+        let mut hooks = self.hooks.borrow_mut();
+        self.past_limit.set(false);
+        if self.already
+            || self.flag.load(core::sync::atomic::Ordering::Relaxed)
+            || hooks.interrupt()
+        {
             return true;
         }
         // The first poll comes after what an earlier search left of the
         // countdown, so it counts for nothing.
-        past_limit = hooks
+        let past = hooks
             .regexp_step_limit()
-            .is_some_and(|limit| steps >= limit);
-        steps += u64::from(oxide_regexp::POLL_INTERVAL);
-        past_limit
-    };
-    let mut countdown = heap.vm.regexp_poll;
-    let compiled = heap.regexps.program(program);
-    let result = match &heap.string(string).repr() {
-        StringRepr::OneByte(bytes) => oxide_regexp::execute_latin1_with_countdown(
-            scratch,
-            compiled,
-            bytes,
-            start,
-            &mut countdown,
-            interrupted,
-        ),
-        StringRepr::TwoByte(units) => oxide_regexp::execute_with_countdown(
-            scratch,
-            compiled,
-            units,
-            start,
-            &mut countdown,
-            interrupted,
-        ),
-    };
-    cx.heap.vm.regexp_poll = countdown;
-    result.map_err(|failure| match failure {
+            .is_some_and(|limit| *steps >= limit);
+        *steps += u64::from(oxide_regexp::POLL_INTERVAL);
+        self.past_limit.set(past);
+        past
+    }
+}
+
+/// The scratch buffers and the interrupt sources, which are separate fields.
+#[inline]
+fn matcher(
+    services: &mut crate::vm::Services,
+    already: bool,
+) -> (&mut oxide_regexp::ScratchCache, MatchPoll<'_>) {
+    (
+        &mut services.regexp_scratch,
+        MatchPoll {
+            already,
+            flag: &services.interrupt,
+            hooks: core::cell::RefCell::new(&mut *services.hooks),
+            past_limit: &services.regexp_past_limit,
+            matches: core::cell::Cell::new(0),
+        },
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn exec_error(cx: &mut Cx<'_>, failure: ExecError) -> Throw {
+    match failure {
         ExecError::OutOfMemory => error::oom(cx.realm),
-        ExecError::Interrupted if past_limit => error::throw(
+        // The script may catch this one.
+        ExecError::Interrupted if cx.host.regexp_past_limit.get() => error::throw(
             cx,
             ErrorKind::Internal,
             "regular expression takes too many steps",
         ),
         ExecError::Interrupted => error::interrupt(cx),
         other => error::throw(cx, ErrorKind::Internal, &other.to_string()),
-    })
+    }
 }
 
-/// `RegExpBuiltinExec` without building the result: a match from
+/// Runs a program returning only the full-match span (no capture recording).
+fn run_span(
+    cx: &mut Cx<'_>,
+    program: u32,
+    string: StringId,
+    start: usize,
+) -> Result<Option<(usize, usize)>, Throw> {
+    let compiled = cx.heap.regexps.program(program);
+    let (scratch, poll) = matcher(cx.host, cx.heap.vm.interrupted);
+    let result = match cx.heap.string(string).repr() {
+        StringRepr::OneByte(bytes) => {
+            scratch.find_latin1_mut(compiled, bytes, start, poll.search())
+        }
+        StringRepr::TwoByte(units) => {
+            scratch
+                .lease()
+                .find_utf16(compiled, units, start, poll.search())
+        }
+    };
+    result
+        .map(|opt| opt.map(|range| (range.start, range.end)))
+        .map_err(|failure| exec_error(cx, failure))
+}
+
+/// Runs a program on a string's own code units, copying captures without
+/// allocating a `RegExpMatch`.
+fn run_captures(
+    cx: &mut Cx<'_>,
+    program: u32,
+    string: StringId,
+    start: usize,
+) -> Result<Option<Captures>, Throw> {
+    let compiled = cx.heap.regexps.program(program);
+    let (scratch, poll) = matcher(cx.host, cx.heap.vm.interrupted);
+    let mut lease = scratch.lease();
+    let matched = match cx.heap.string(string).repr() {
+        StringRepr::OneByte(bytes) => lease.exec_latin1(compiled, bytes, start, poll.search()),
+        StringRepr::TwoByte(units) => lease.exec_utf16(compiled, units, start, poll.search()),
+    };
+    let out = match matched {
+        Ok(true) => Ok(Some(Captures::from_lease(&lease))),
+        Ok(false) => Ok(None),
+        Err(failure) => Err(failure),
+    };
+    drop(lease);
+    out.map_err(|failure| exec_error(cx, failure))
+}
+
+/// `RegExpBuiltinExec` span-only path (for `test`): updates `lastIndex` for
+/// global/sticky expressions without recording sub-captures.
+fn builtin_match_span(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    string: StringId,
+) -> Result<Option<(usize, usize)>, Throw> {
+    let start = last_index(cx, object)?;
+    let flags = flags_of(cx, object);
+    let moves = flags.contains(RegExpFlags::GLOBAL) || flags.contains(RegExpFlags::STICKY);
+    let start = if moves { start } else { 0 };
+    let length = cx.heap.string_len(string) as u64;
+    if start > length {
+        if moves {
+            set_last_index(cx, object, Value::int32(0))?;
+        }
+        return Ok(None);
+    }
+    let program = cx.heap.header(object).payload;
+    match run_span(cx, program, string, start as usize)? {
+        None => {
+            if moves {
+                set_last_index(cx, object, Value::int32(0))?;
+            }
+            Ok(None)
+        }
+        Some(span) => {
+            if moves {
+                set_last_index(cx, object, index_value(span.1 as u64))?;
+            }
+            Ok(Some(span))
+        }
+    }
+}
+
+/// `RegExpBuiltinExec` without building the result array: a match from
 /// `lastIndex` for a global or sticky expression (which then moves
 /// `lastIndex`), from 0 otherwise.
 fn builtin_match(
     cx: &mut Cx<'_>,
     object: ObjectId,
     string: StringId,
-) -> Result<Option<RegExpMatch>, Throw> {
+) -> Result<Option<Captures>, Throw> {
     // `ToLength(lastIndex)` may recompile the expression (`compile`): the
     // flags and the program are read after it.
     let start = last_index(cx, object)?;
@@ -746,7 +1062,7 @@ fn builtin_match(
         return Ok(None);
     }
     let program = cx.heap.header(object).payload;
-    match run(cx, program, string, start as usize)? {
+    match run_captures(cx, program, string, start as usize)? {
         None => {
             if moves {
                 set_last_index(cx, object, Value::int32(0))?;
@@ -755,7 +1071,7 @@ fn builtin_match(
         }
         Some(found) => {
             if moves {
-                let end = found.capture(0).map_or(start as usize, |range| range.end);
+                let end = found.get(0).map_or(start as usize, |(_, end)| end);
                 set_last_index(cx, object, index_value(end as u64))?;
             }
             Ok(Some(found))
@@ -763,34 +1079,45 @@ fn builtin_match(
     }
 }
 
-/// The match array: the matched text and the captures (`undefined` for one
-/// that did not participate), `index`, `input`, `groups`, and `indices` for
-/// an expression with the `d` flag.
-fn match_array(
+#[cold]
+#[inline(never)]
+fn match_array_slow(
     cx: &mut Cx<'_>,
     object: ObjectId,
     string: StringId,
-    found: &RegExpMatch,
+    captures: &[(u32, u32)],
 ) -> Result<Value, Throw> {
-    let captures = found.captures().to_vec();
-    // A fresh array: the elements and then `index`, `input` and `groups`
-    // go straight into its storage (no setter or prototype can intervene).
+    let start = captures
+        .first()
+        .filter(|&&(s, _)| s != u32::MAX)
+        .map_or(0, |&(s, _)| s as usize);
+    let program = cx.heap.header(object).payload;
+    let compiled = cx.heap.regexps.program(program);
+    let has_groups = compiled.group_names().is_some();
+    let has_indices = compiled.flags().contains(RegExpFlags::HAS_INDICES);
     let prototype = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
+    // General path (also populates `regexp_shapes[1]` on first use).
     let array = cx
         .heap
         .alloc_array(Some(prototype), captures.len() as u32)
         .map_err(|error| error::heap_error(cx, error))?;
     root(cx, Value::object(array));
-    let start = captures[0].as_ref().map_or(0, |range| range.start);
     let names = cx.realm.names;
-    let mut values = Vec::with_capacity(captures.len());
-    for capture in &captures {
-        let value = match capture {
-            Some(range) => substring_value(cx, string, range.start, range.end)?,
-            None => Value::UNDEFINED,
+    let mut values = if has_groups {
+        Vec::with_capacity(captures.len())
+    } else {
+        Vec::new()
+    };
+    for &(cap_start, cap_end) in captures {
+        let value = if cap_start != u32::MAX {
+            substring_value(cx, string, cap_start as usize, cap_end as usize)?
+        } else {
+            Value::UNDEFINED
         };
-        root(cx, value);
-        values.push(value);
+        if has_groups {
+            root(cx, value);
+            values.push(value);
+        }
         cx.heap
             .push_element(array, value)
             .map_err(|error| error::heap_error(cx, error))?;
@@ -803,14 +1130,16 @@ fn match_array(
             .add_property(array, Names::key(key), crate::PropertyFlags::DEFAULT, value)
             .map_err(|error| error::heap_error(cx, error))?;
     }
-    let program = cx.heap.header(object).payload;
-    let group_names: Option<Vec<Option<Vec<u16>>>> =
+    let group_names: Option<Vec<Option<Vec<u16>>>> = if has_groups {
         cx.heap.regexps.program(program).group_names().map(|names| {
             names
                 .iter()
                 .map(|name| name.as_ref().map(|name| name.to_vec()))
                 .collect()
-        });
+        })
+    } else {
+        None
+    };
     let groups = match &group_names {
         Some(group_names) => Value::object(groups_object(cx, group_names, &values, |_, value| {
             Ok(value)
@@ -826,18 +1155,40 @@ fn match_array(
             groups,
         )
         .map_err(|error| error::heap_error(cx, error))?;
-    if flags_of(cx, object).contains(RegExpFlags::HAS_INDICES) {
+    if cx.heap.regexp_shapes[1].is_none() {
+        debug_assert_eq!(
+            cx.heap
+                .lookup_own(array, Names::key(names.index))
+                .map(|(s, _)| s),
+            Some(0)
+        );
+        debug_assert_eq!(
+            cx.heap
+                .lookup_own(array, Names::key(names.input))
+                .map(|(s, _)| s),
+            Some(1)
+        );
+        debug_assert_eq!(
+            cx.heap
+                .lookup_own(array, Names::key(names.groups))
+                .map(|(s, _)| s),
+            Some(2)
+        );
+        cx.heap.regexp_shapes[1] = Some(cx.heap.shape_of(array));
+    }
+    if has_indices {
         let mut pairs = Vec::with_capacity(captures.len());
-        for capture in &captures {
-            let pair = match capture {
-                Some(range) => Value::object(internal::array_from_list(
+        for &(cap_start, cap_end) in captures {
+            let pair = if cap_start != u32::MAX {
+                Value::object(internal::array_from_list(
                     cx,
                     &[
-                        index_value(range.start as u64),
-                        index_value(range.end as u64),
+                        index_value(u64::from(cap_start)),
+                        index_value(u64::from(cap_end)),
                     ],
-                )?),
-                None => Value::UNDEFINED,
+                )?)
+            } else {
+                Value::UNDEFINED
             };
             root(cx, pair);
             pairs.push(pair);
@@ -869,6 +1220,50 @@ fn match_array(
     Ok(Value::object(array))
 }
 
+/// The match array: the matched text and the captures (`undefined` for one
+/// that did not participate), `index`, `input`, `groups`, and `indices` for
+/// an expression with the `d` flag.
+fn match_array(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    string: StringId,
+    captures: &[(u32, u32)],
+) -> Result<Value, Throw> {
+    let program = cx.heap.header(object).payload;
+    let compiled = cx.heap.regexps.program(program);
+    let has_groups = compiled.group_names().is_some();
+    let has_indices = compiled.flags().contains(RegExpFlags::HAS_INDICES);
+    if !has_groups
+        && !has_indices
+        && let Some(shape) = cx.heap.regexp_shapes[1]
+    {
+        let prototype = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
+        let start = captures
+            .first()
+            .filter(|&&(s, _)| s != u32::MAX)
+            .map_or(0, |&(s, _)| s as usize);
+        let slot_values = [
+            index_value(start as u64),
+            Value::string(string),
+            Value::UNDEFINED,
+        ];
+        let array = cx
+            .heap
+            .alloc_array_with_shape(Some(prototype), shape, &slot_values, captures.len() as u32)
+            .map_err(|error| error::heap_error(cx, error))?;
+        root(cx, Value::object(array));
+        for (index, &(cap_start, cap_end)) in captures.iter().enumerate() {
+            if cap_start != u32::MAX {
+                let value = substring_value(cx, string, cap_start as usize, cap_end as usize)?;
+                cx.heap
+                    .set_dense_element_existing(array, index as u32, value);
+            }
+        }
+        return Ok(Value::object(array));
+    }
+    match_array_slow(cx, object, string, captures)
+}
+
 /// A null-prototype `groups` object: each named group's value (of the
 /// participating group when a name is duplicated).
 fn groups_object(
@@ -898,23 +1293,324 @@ fn groups_object(
     Ok(groups)
 }
 
+const MAX_RETAINED_CAPTURES_BUF: usize = 256;
+
+#[cold]
+#[inline(never)]
+fn builtin_exec_utf16(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    string: StringId,
+    program: u32,
+    start: usize,
+    moves: bool,
+) -> Result<Value, Throw> {
+    let compiled = cx.heap.regexps.program(program);
+    let mut cap_buf = core::mem::take(&mut cx.host.regexp_captures);
+    cap_buf.clear();
+    let (scratch, poll) = matcher(cx.host, cx.heap.vm.interrupted);
+    let ok = {
+        let StringRepr::TwoByte(units) = cx.heap.string(string).repr() else {
+            unreachable!("checked two-byte");
+        };
+        let mut lease = scratch.lease();
+        match lease.exec_utf16(compiled, units, start, poll.search()) {
+            Ok(true) => {
+                let len = lease.capture_count();
+                let (span0, raw) = lease.raw_captures();
+                cap_buf.reserve(len);
+                if len > 0 {
+                    cap_buf.push(
+                        span0.map_or(NO_CAPTURE, |range| (range.start as u32, range.end as u32)),
+                    );
+                    for index in 1..len {
+                        let base = index * 2;
+                        let pair = if let (Some(&Some(s)), Some(&Some(e))) =
+                            (raw.get(base), raw.get(base + 1))
+                            && s <= e
+                        {
+                            (s as u32, e as u32)
+                        } else {
+                            NO_CAPTURE
+                        };
+                        cap_buf.push(pair);
+                    }
+                }
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(failure) => Err(failure),
+        }
+    };
+    let result = match ok {
+        Err(failure) => Err(exec_error(cx, failure)),
+        Ok(false) => {
+            if moves {
+                set_last_index(cx, object, Value::int32(0))?;
+            }
+            Ok(Value::NULL)
+        }
+        Ok(true) => {
+            if moves {
+                let end = cap_buf
+                    .first()
+                    .filter(|&&(s, _)| s != u32::MAX)
+                    .map_or(start, |&(_, e)| e as usize);
+                set_last_index(cx, object, index_value(end as u64))?;
+            }
+            root(cx, Value::string(string));
+            match_array(cx, object, string, &cap_buf)
+        }
+    };
+    if cap_buf.capacity() <= MAX_RETAINED_CAPTURES_BUF {
+        cap_buf.clear();
+        cx.host.regexp_captures = cap_buf;
+    }
+    result
+}
+
+#[cold]
+#[inline(never)]
+fn builtin_exec_many_captures_latin1(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    string: StringId,
+    program: u32,
+    start: usize,
+    moves: bool,
+    fast_li_slot: Option<u32>,
+) -> Result<Value, Throw> {
+    let compiled = cx.heap.regexps.program(program);
+    let cap_count = usize::from(compiled.capture_count());
+    let mut cap_buf = core::mem::take(&mut cx.host.regexp_captures);
+    cap_buf.clear();
+    let ok = {
+        let StringRepr::OneByte(bytes) = cx.heap.string(string).repr() else {
+            unreachable!("checked one-byte");
+        };
+        let (scratch, poll) = matcher(cx.host, cx.heap.vm.interrupted);
+        let res = scratch.exec_latin1_mut(compiled, bytes, start, poll.search());
+        let out = match res {
+            Ok(Some((span0, raw))) => {
+                cap_buf.reserve(cap_count);
+                if cap_count > 0 {
+                    cap_buf.push((span0.start as u32, span0.end as u32));
+                    for index in 1..cap_count {
+                        let base = index * 2;
+                        let pair = if let (Some(&Some(s)), Some(&Some(e))) =
+                            (raw.get(base), raw.get(base + 1))
+                            && s <= e
+                        {
+                            (s as u32, e as u32)
+                        } else {
+                            NO_CAPTURE
+                        };
+                        cap_buf.push(pair);
+                    }
+                }
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(failure) => Err(failure),
+        };
+        scratch.trim_if_oversized();
+        out
+    };
+    let result = match ok {
+        Err(failure) => Err(exec_error(cx, failure)),
+        Ok(false) => {
+            if moves {
+                match fast_li_slot {
+                    Some(slot) => cx.heap.set_slot(object, slot, Value::int32(0)),
+                    None => set_last_index(cx, object, Value::int32(0))?,
+                }
+            }
+            Ok(Value::NULL)
+        }
+        Ok(true) => {
+            if moves {
+                let end = cap_buf
+                    .first()
+                    .filter(|&&(s, _)| s != u32::MAX)
+                    .map_or(start, |&(_, e)| e as usize);
+                match fast_li_slot {
+                    Some(slot) => cx.heap.set_slot(object, slot, index_value(end as u64)),
+                    None => set_last_index(cx, object, index_value(end as u64))?,
+                }
+            }
+            root(cx, Value::string(string));
+            match_array(cx, object, string, &cap_buf)
+        }
+    };
+    if cap_buf.capacity() <= MAX_RETAINED_CAPTURES_BUF {
+        cap_buf.clear();
+        cx.host.regexp_captures = cap_buf;
+    }
+    result
+}
+
 /// `RegExpBuiltinExec`.
 fn builtin_exec(cx: &mut Cx<'_>, object: ObjectId, string: StringId) -> Result<Value, Throw> {
-    match builtin_match(cx, object, string)? {
-        Some(found) => match_array(cx, object, string, &found),
-        None => Ok(Value::NULL),
+    // `ToLength(lastIndex)` may recompile the expression (`compile`): the
+    // flags and the program are read after it.
+    let mut fast_li_slot: Option<u32> = None;
+    let start = match last_index_slot(cx, object) {
+        Some(slot) => {
+            let value = cx.heap.get_slot(object, slot);
+            if let Some(index) = value.as_int32()
+                && index >= 0
+            {
+                fast_li_slot = Some(slot);
+                index as u64
+            } else {
+                internal::to_length(cx, value)?
+            }
+        }
+        None => last_index(cx, object)?,
+    };
+    let program = cx.heap.header(object).payload;
+    let compiled = cx.heap.regexps.program(program);
+    let flags = compiled.flags();
+    let moves = flags.contains(RegExpFlags::GLOBAL) || flags.contains(RegExpFlags::STICKY);
+    let start = if moves { start } else { 0 };
+    let length = cx.heap.string_len(string) as u64;
+    if start > length {
+        if moves {
+            match fast_li_slot {
+                Some(slot) => cx.heap.set_slot(object, slot, Value::int32(0)),
+                None => set_last_index(cx, object, Value::int32(0))?,
+            }
+        }
+        return Ok(Value::NULL);
+    }
+    if !cx.heap.string_is_one_byte(string) {
+        return builtin_exec_utf16(cx, object, string, program, start as usize, moves);
+    }
+    let cap_count = usize::from(compiled.capture_count());
+    if cap_count == 1
+        && !flags.contains(RegExpFlags::HAS_INDICES)
+        && let Some(shape) = cx.heap.regexp_shapes[1]
+    {
+        let StringRepr::OneByte(bytes) = cx.heap.string(string).repr() else {
+            unreachable!("checked one-byte");
+        };
+        let (scratch, poll) = matcher(cx.host, cx.heap.vm.interrupted);
+        let found = scratch.find_latin1_mut(compiled, bytes, start as usize, poll.search());
+        return match found.map_err(|failure| exec_error(cx, failure))? {
+            None => {
+                if moves {
+                    match fast_li_slot {
+                        Some(slot) => cx.heap.set_slot(object, slot, Value::int32(0)),
+                        None => set_last_index(cx, object, Value::int32(0))?,
+                    }
+                }
+                Ok(Value::NULL)
+            }
+            Some(range) => {
+                if moves {
+                    match fast_li_slot {
+                        Some(slot) => cx
+                            .heap
+                            .set_slot(object, slot, index_value(range.end as u64)),
+                        None => set_last_index(cx, object, index_value(range.end as u64))?,
+                    }
+                }
+                root(cx, Value::string(string));
+                let matched = substring_value(cx, string, range.start, range.end)?;
+                let prototype = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
+                let slot_values = [
+                    index_value(range.start as u64),
+                    Value::string(string),
+                    Value::UNDEFINED,
+                ];
+                let array = cx
+                    .heap
+                    .alloc_array_with_shape_elements(
+                        Some(prototype),
+                        shape,
+                        &slot_values,
+                        &[matched],
+                    )
+                    .map_err(|error| error::heap_error(cx, error))?;
+                Ok(Value::object(array))
+            }
+        };
+    }
+    if cap_count > INLINE_CAPTURES {
+        return builtin_exec_many_captures_latin1(
+            cx,
+            object,
+            string,
+            program,
+            start as usize,
+            moves,
+            fast_li_slot,
+        );
+    }
+    let mut stack_caps = [NO_CAPTURE; INLINE_CAPTURES];
+    let matched = {
+        let StringRepr::OneByte(bytes) = cx.heap.string(string).repr() else {
+            unreachable!("checked one-byte");
+        };
+        let (scratch, poll) = matcher(cx.host, cx.heap.vm.interrupted);
+        let res = scratch.exec_latin1_mut(compiled, bytes, start as usize, poll.search());
+        let out = match res {
+            Ok(Some((span0, raw))) => {
+                if cap_count > 0 {
+                    stack_caps[0] = (span0.start as u32, span0.end as u32);
+                    for (index, slot) in stack_caps.iter_mut().enumerate().take(cap_count).skip(1) {
+                        let base = index * 2;
+                        if let (Some(&Some(s)), Some(&Some(e))) = (raw.get(base), raw.get(base + 1))
+                            && s <= e
+                        {
+                            *slot = (s as u32, e as u32);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(failure) => Err(failure),
+        };
+        scratch.trim_if_oversized();
+        out
+    };
+    match matched.map_err(|failure| exec_error(cx, failure))? {
+        false => {
+            if moves {
+                match fast_li_slot {
+                    Some(slot) => cx.heap.set_slot(object, slot, Value::int32(0)),
+                    None => set_last_index(cx, object, Value::int32(0))?,
+                }
+            }
+            Ok(Value::NULL)
+        }
+        true => {
+            if moves {
+                let end = if stack_caps[0].0 != u32::MAX {
+                    stack_caps[0].1 as usize
+                } else {
+                    start as usize
+                };
+                match fast_li_slot {
+                    Some(slot) => cx.heap.set_slot(object, slot, index_value(end as u64)),
+                    None => set_last_index(cx, object, index_value(end as u64))?,
+                }
+            }
+            match_array(cx, object, string, &stack_caps[..cap_count])
+        }
     }
 }
 
 /// Whether `object`'s `exec` is the intrinsic one.
 fn intrinsic_exec(cx: &mut Cx<'_>, object: ObjectId) -> Result<bool, Throw> {
     refresh_flag_cache(cx);
-    // An unmodified instance over an unmodified prototype: one slot read.
-    if let Some(cache) = cx.realm.regexp_flags.get() {
+    if let Some(cache) = flag_cache(cx) {
         let heap = &*cx.heap;
         let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
-        if heap.object_kind(object) == ObjectKind::RegExp
-            && Some(heap.shape_of(object)) == cx.heap.regexp_instance_shape.map(|(shape, _)| shape)
+        let header = heap.header(object);
+        if header.kind == ObjectKind::RegExp
+            && Some(header.shape) == cx.realm.regexp_instance_shape.get().map(|(shape, _)| shape)
             && heap.prototype_of(object) == Some(prototype)
             && heap.shape_of(prototype) == cache.shape
         {
@@ -960,8 +1656,11 @@ pub(super) fn exec(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let Some(object) = regexp_object(cx, this) else {
         return Err(error::object_expected(cx, "RegExp"));
     };
-    let string = site.arg(cx, 0);
-    let string = to_string_id(cx, string)?;
+    let arg0 = site.arg(cx, 0);
+    let string = match arg0.as_string() {
+        Some(string) => string,
+        None => to_string_id(cx, arg0)?,
+    };
     builtin_exec(cx, object, string)
 }
 
@@ -978,7 +1677,9 @@ pub(super) fn test(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     if let Some(object) = regexp_object(cx, this)
         && intrinsic_exec(cx, object)?
     {
-        return Ok(Value::bool(builtin_match(cx, object, string)?.is_some()));
+        return Ok(Value::bool(
+            builtin_match_span(cx, object, string)?.is_some(),
+        ));
     }
     let exec = property::get(cx, this, Names::key(cx.realm.names.exec))?;
     if ops::is_callable(cx.heap, exec) {
@@ -995,7 +1696,9 @@ pub(super) fn test(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let Some(object) = regexp_object(cx, this) else {
         return Err(error::object_expected(cx, "RegExp"));
     };
-    Ok(Value::bool(builtin_match(cx, object, string)?.is_some()))
+    Ok(Value::bool(
+        builtin_match_span(cx, object, string)?.is_some(),
+    ))
 }
 
 // ---- the Symbol protocol ----
@@ -1053,38 +1756,147 @@ fn matched_text(cx: &mut Cx<'_>, result: Value) -> Result<StringId, Throw> {
     to_string_id(cx, matched)
 }
 
+#[inline]
+fn advance_utf16(units: &[u16], index: usize, unicode: bool) -> usize {
+    if !unicode || index + 1 >= units.len() {
+        return index + 1;
+    }
+    let lead = units[index];
+    let trail = units[index + 1];
+    if (0xD800..0xDC00).contains(&lead) && (0xDC00..0xE000).contains(&trail) {
+        index + 2
+    } else {
+        index + 1
+    }
+}
+
+/// What `run` makes in its own memory of at most the units or entries it is
+/// given, of `bytes` each, or `None` when it needs more: the string limit, or
+/// what the heap cap leaves (after a collection, when that is too little at
+/// first, and `run` starts again). What it uses is rooted.
+fn within_room<T>(
+    cx: &mut Cx<'_>,
+    bytes: usize,
+    run: impl Fn(&mut Cx<'_>, usize) -> Result<Option<T>, ExecError>,
+) -> Result<T, Throw> {
+    if cfg!(feature = "gc-stress") {
+        cx.heap.collect();
+    }
+    for collected in [false, true] {
+        if collected {
+            cx.heap.collect();
+        }
+        let most = (cx.heap.room_to_hold() / bytes).min(MAX_STRING);
+        match run(cx, most) {
+            Ok(Some(made)) => return Ok(made),
+            Ok(None) if most == MAX_STRING => return Err(error::string_too_long(cx)),
+            Ok(None) => {}
+            Err(failure) => return Err(exec_error(cx, failure)),
+        }
+    }
+    Err(error::out_of_memory(cx))
+}
+
+/// Counts a finished list of `entries` to the heap cap, within
+/// [`building`].
+fn hold_list<T>(cx: &mut Cx<'_>, entries: &[T]) -> Result<(), Throw> {
+    cx.heap
+        .hold(size_of_val(entries))
+        .map_err(|error| error::heap_error(cx, error))
+}
+
+fn symbol_match_pristine(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    string: StringId,
+    flags: RegExpFlags,
+) -> Result<Value, Throw> {
+    if !flags.contains(RegExpFlags::GLOBAL) {
+        return builtin_exec(cx, object, string);
+    }
+    let unicode = flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
+    set_last_index(cx, object, Value::int32(0))?;
+    root(cx, Value::string(string));
+    let program = cx.heap.header(object).payload;
+    let spans = within_room(cx, size_of::<(usize, usize)>(), |cx, most| {
+        let compiled = cx.heap.regexps.program(program);
+        let (scratch, poll) = matcher(cx.host, cx.heap.vm.interrupted);
+        let mut lease = scratch.lease();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        match cx.heap.string(string).repr() {
+            StringRepr::OneByte(bytes) => {
+                let len = bytes.len();
+                let mut pos = 0usize;
+                while let Some(range) =
+                    lease.find_latin1_fast(compiled, bytes, pos, poll.search())?
+                {
+                    if spans.len() == most {
+                        return Ok(None);
+                    }
+                    spans.push((range.start, range.end));
+                    poll.matched()?;
+                    pos = if range.is_empty() {
+                        range.end + 1
+                    } else {
+                        range.end
+                    };
+                    if pos > len {
+                        break;
+                    }
+                }
+            }
+            StringRepr::TwoByte(units) => {
+                let len = units.len();
+                let mut pos = 0usize;
+                while let Some(range) = lease.find_utf16(compiled, units, pos, poll.search())? {
+                    if spans.len() == most {
+                        return Ok(None);
+                    }
+                    spans.push((range.start, range.end));
+                    poll.matched()?;
+                    pos = if range.is_empty() {
+                        advance_utf16(units, range.end, unicode)
+                    } else {
+                        range.end
+                    };
+                    if pos > len {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(Some(spans))
+    })?;
+    if spans.is_empty() {
+        return Ok(Value::NULL);
+    }
+    building(cx, |cx| {
+        hold_list(cx, &spans)?;
+        let prototype = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
+        let array = cx
+            .heap
+            .alloc_array(Some(prototype), spans.len() as u32)
+            .map_err(|error| error::heap_error(cx, error))?;
+        root(cx, Value::object(array));
+        for (start, end) in spans {
+            error::step(cx)?;
+            let matched = substring_value(cx, string, start, end)?;
+            cx.heap
+                .push_element(array, matched)
+                .map_err(|error| error::heap_error(cx, error))?;
+        }
+        Ok(Value::object(array))
+    })
+}
+
 /// `RegExp.prototype[Symbol.match](string)`.
 pub(super) fn symbol_match(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let object = this_object(cx, &site)?;
     let string = site.arg(cx, 0);
     let string = to_string_id(cx, string)?;
-    if let Some(flags) = pristine_exec_flags(cx, object)?
-        && flags.contains(RegExpFlags::GLOBAL)
-    {
-        // The matched texts straight from the matcher.
-        let unicode =
-            flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
-        set_last_index(cx, object, Value::int32(0))?;
-        let array = internal::array_create(cx, 0)?;
-        root(cx, Value::object(array));
-        let mut count = 0u32;
-        while let Some(found) = builtin_match(cx, object, string)? {
-            let range = found.captures()[0].clone().unwrap_or(0..0);
-            let matched = substring_value(cx, string, range.start, range.end)?;
-            root(cx, matched);
-            cx.heap
-                .push_element(array, matched)
-                .map_err(|error| error::heap_error(cx, error))?;
-            count += 1;
-            if range.is_empty() {
-                advance_empty(cx, object, string, unicode)?;
-            }
-        }
-        return Ok(if count == 0 {
-            Value::NULL
-        } else {
-            Value::object(array)
-        });
+    refresh_flag_cache(cx);
+    if let Some(flags) = pristine_exec_flags(cx, object) {
+        return symbol_match_pristine(cx, object, string, flags);
     }
     let flags = flags_text(cx, object)?;
     if !has(&flags, b'g') {
@@ -1199,6 +2011,7 @@ fn replace_growing(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let object = this_object(cx, &site)?;
     let string = site.arg(cx, 0);
     let string = to_string_id(cx, string)?;
+    root(cx, Value::string(string));
     let length = cx.heap.string_len(string);
     let replace_value = site.arg(cx, 1);
     let functional = ops::is_callable(cx.heap, replace_value);
@@ -1206,15 +2019,24 @@ fn replace_growing(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         None
     } else {
         let replacement = to_string_id(cx, replace_value)?;
-        Some(units(cx, replacement)?)
+        root(cx, Value::string(replacement));
+        Some(replacement)
     };
     // Unobservably the generic path's work: every flag getter and `exec`
     // are the intrinsics (QuickJS's string-replacement fast path checks
     // only `flags`, `global` and `unicode`, so it skips reads of the
     // others' own getters).
-    if let Some(flags) = pristine_exec_flags(cx, object)? {
-        return replace_pristine(cx, object, string, flags, replace_value, replacement);
+    refresh_flag_cache(cx);
+    if let Some(flags) = pristine_exec_flags(cx, object) {
+        return match replacement {
+            Some(repl_string) => replace_pristine_string(cx, object, string, flags, repl_string),
+            None => replace_pristine_functional(cx, object, string, flags, replace_value),
+        };
     }
+    let replacement_units = match replacement {
+        Some(id) => Some(units(cx, id)?),
+        None => None,
+    };
     let flags = flags_text(cx, object)?;
     let global = has(&flags, b'g');
     let unicode = has(&flags, b'u') || has(&flags, b'v');
@@ -1306,7 +2128,7 @@ fn replace_growing(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
                     None => None,
                 });
             }
-            let replacement = replacement.clone().unwrap_or_default();
+            let replacement = replacement_units.as_deref().unwrap_or(&[]);
             substitute_with_groups(
                 cx,
                 &text,
@@ -1314,7 +2136,7 @@ fn replace_growing(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
                 &matched_units,
                 &capture_units,
                 groups,
-                &replacement,
+                replacement,
             )?
         };
         error::work(cx, replaced.len() + matched_units.len())?;
@@ -1335,145 +2157,850 @@ fn replace_growing(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
 /// intrinsic one and whose program has no named groups: then `RegExpExec`'s
 /// result arrays are fresh, ordinary and unobservable, and the protocol
 /// methods may work from the matcher's captures directly.
-fn pristine_exec_flags(cx: &mut Cx<'_>, object: ObjectId) -> Result<Option<RegExpFlags>, Throw> {
-    refresh_flag_cache(cx);
-    let Some(cache) = cx.realm.regexp_flags.get() else {
-        return Ok(None);
-    };
-    let Some(flags) = pristine_flags(cx, object, &cache) else {
-        return Ok(None);
-    };
-    let program = cx.heap.header(object).payload;
-    if cx.heap.regexps.program(program).group_names().is_some() || !intrinsic_exec(cx, object)? {
-        return Ok(None);
-    }
-    #[cfg(any(feature = "ic-stats", debug_assertions))]
+#[inline]
+fn pristine_exec_flags_with(
+    cx: &Cx<'_>,
+    object: ObjectId,
+    cache: &RegExpFlagCache,
+) -> Option<RegExpFlags> {
+    let heap = &*cx.heap;
+    let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
+    let header = heap.header(object);
+    if header.kind != ObjectKind::RegExp
+        || Some(header.shape) != cx.realm.regexp_instance_shape.get().map(|(shape, _)| shape)
+        || heap.prototype_of(object) != Some(prototype)
+        || !cache.is_proto_pristine(heap, prototype)
     {
-        let calls = &cx.heap.regexps.pristine_calls;
-        calls.set(calls.get() + 1);
+        return None;
     }
-    Ok(Some(flags))
+    let compiled = heap.regexps.program(header.payload);
+    if compiled.group_names().is_some() {
+        return None;
+    }
+    Some(compiled.flags())
 }
 
-/// `RegExp.prototype[Symbol.replace]` for a pristine expression
-/// ([`pristine_exec_flags`]): the same `lastIndex` traffic, the matches
-/// taken from the matcher.
-fn replace_pristine(
+#[inline]
+fn pristine_exec_flags(cx: &Cx<'_>, object: ObjectId) -> Option<RegExpFlags> {
+    let flags = pristine_exec_flags_with(cx, object, flag_cache(cx)?);
+    #[cfg(any(feature = "ic-stats", debug_assertions))]
+    if flags.is_some() {
+        count_pristine(cx);
+    }
+    flags
+}
+
+/// Counts a protocol call on the pristine path, for the tests of when it is
+/// taken.
+#[cfg(any(feature = "ic-stats", debug_assertions))]
+fn count_pristine(cx: &Cx<'_>) {
+    let calls = &cx.heap.regexps.pristine_calls;
+    calls.set(calls.get() + 1);
+}
+
+/// Whether `object` is an unmodified `%RegExp%` instance whose `exec` is the
+/// intrinsic one. Unlike `pristine_exec_flags`, this does not depend on
+/// `RegExp.prototype.flags` or the individual flag getters (used by
+/// `@@search`, which never reads `flags`).
+#[inline]
+fn pristine_exec_only(cx: &Cx<'_>, object: ObjectId) -> bool {
+    let Some(cache) = flag_cache(cx) else {
+        return false;
+    };
+    let heap = &*cx.heap;
+    let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
+    let header = heap.header(object);
+    header.kind == ObjectKind::RegExp
+        && Some(header.shape) == cx.realm.regexp_instance_shape.get().map(|(shape, _)| shape)
+        && heap.prototype_of(object) == Some(prototype)
+        && cache.is_proto_exec_pristine(heap, prototype)
+}
+
+#[inline]
+fn append_bytes(out: &mut Vec<u8>, slice: &[u8], most: usize) -> Result<(), ()> {
+    if out.len().checked_add(slice.len()).is_none_or(|n| n > most) {
+        return Err(());
+    }
+    out.extend_from_slice(slice);
+    Ok(())
+}
+
+#[inline]
+fn append_u16s(out: &mut Vec<u16>, slice: &[u16], most: usize) -> Result<(), ()> {
+    if out.len().checked_add(slice.len()).is_none_or(|n| n > most) {
+        return Err(());
+    }
+    out.extend_from_slice(slice);
+    Ok(())
+}
+
+/// Latin-1 `GetSubstitution` (when no named groups exist), writing directly
+/// into `out` from the matcher's `ScratchLease` with zero intermediate allocations.
+fn substitution_latin1(
+    string: &[u8],
+    position: usize,
+    matched: &[u8],
+    lease: &ScratchLease<'_>,
+    replacement: &[u8],
+    out: &mut Vec<u8>,
+    most: usize,
+) -> Result<(), ()> {
+    let num_captures = lease.capture_count().saturating_sub(1);
+    let mut at = 0;
+    while at < replacement.len() {
+        let Some(rel) = replacement[at..].iter().position(|&b| b == b'$') else {
+            return append_bytes(out, &replacement[at..], most);
+        };
+        if rel > 0 {
+            append_bytes(out, &replacement[at..at + rel], most)?;
+            at += rel;
+        }
+        if at + 1 == replacement.len() {
+            return append_bytes(out, b"$", most);
+        }
+        let next = replacement[at + 1];
+        match next {
+            b'$' => {
+                append_bytes(out, b"$", most)?;
+                at += 2;
+            }
+            b'&' => {
+                append_bytes(out, matched, most)?;
+                at += 2;
+            }
+            b'`' => {
+                append_bytes(out, &string[..position.min(string.len())], most)?;
+                at += 2;
+            }
+            b'\'' => {
+                let end = (position + matched.len()).min(string.len());
+                append_bytes(out, &string[end..], most)?;
+                at += 2;
+            }
+            b'0'..=b'9' => {
+                let first = usize::from(next - b'0');
+                let two = replacement
+                    .get(at + 2)
+                    .filter(|&&b| b.is_ascii_digit())
+                    .map(|&b| first * 10 + usize::from(b - b'0'));
+                let (index, width) = match two {
+                    Some(index) if index >= 1 && index <= num_captures => (index, 3),
+                    _ => (first, 2),
+                };
+                if index >= 1 && index <= num_captures {
+                    if let Some(range) = lease.capture(index) {
+                        append_bytes(out, &string[range], most)?;
+                    }
+                    at += width;
+                } else {
+                    append_bytes(out, b"$", most)?;
+                    at += 1;
+                }
+            }
+            _ => {
+                append_bytes(out, b"$", most)?;
+                at += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// UTF-16 `GetSubstitution` (when no named groups exist), reading captures
+/// directly from `ScratchLease` into `out`.
+fn substitution_utf16(
+    string: &[u16],
+    position: usize,
+    matched: &[u16],
+    lease: &ScratchLease<'_>,
+    replacement: &[u16],
+    out: &mut Vec<u16>,
+    most: usize,
+) -> Result<(), ()> {
+    let dollar = u16::from(b'$');
+    let num_captures = lease.capture_count().saturating_sub(1);
+    let mut at = 0;
+    while at < replacement.len() {
+        let Some(rel) = replacement[at..].iter().position(|&u| u == dollar) else {
+            return append_u16s(out, &replacement[at..], most);
+        };
+        if rel > 0 {
+            append_u16s(out, &replacement[at..at + rel], most)?;
+            at += rel;
+        }
+        if at + 1 == replacement.len() {
+            return append_u16s(out, &[dollar], most);
+        }
+        let next = replacement[at + 1];
+        let is_digit = |u: u16| (u16::from(b'0')..=u16::from(b'9')).contains(&u);
+        if next == dollar {
+            append_u16s(out, &[dollar], most)?;
+            at += 2;
+        } else if next == u16::from(b'&') {
+            append_u16s(out, matched, most)?;
+            at += 2;
+        } else if next == u16::from(b'`') {
+            append_u16s(out, &string[..position.min(string.len())], most)?;
+            at += 2;
+        } else if next == u16::from(b'\'') {
+            let end = (position + matched.len()).min(string.len());
+            append_u16s(out, &string[end..], most)?;
+            at += 2;
+        } else if is_digit(next) {
+            let first = usize::from(next - u16::from(b'0'));
+            let two = replacement
+                .get(at + 2)
+                .filter(|&&u| is_digit(u))
+                .map(|&u| first * 10 + usize::from(u - u16::from(b'0')));
+            let (index, width) = match two {
+                Some(index) if index >= 1 && index <= num_captures => (index, 3),
+                _ => (first, 2),
+            };
+            if index >= 1 && index <= num_captures {
+                if let Some(range) = lease.capture(index) {
+                    append_u16s(out, &string[range], most)?;
+                }
+                at += width;
+            } else {
+                append_u16s(out, &[dollar], most)?;
+                at += 1;
+            }
+        } else {
+            append_u16s(out, &[dollar], most)?;
+            at += 1;
+        }
+    }
+    Ok(())
+}
+
+enum ReplaceOutcome {
+    Unchanged,
+    OneByte,
+    TwoByte(Vec<u16>),
+    TooLong,
+}
+
+const MAX_RETAINED_REPLACE_BUF: usize = 64 * 1024;
+
+fn substitution_latin1_no_captures(
+    string: &[u8],
+    position: usize,
+    matched: &[u8],
+    replacement: &[u8],
+    out: &mut Vec<u8>,
+    most: usize,
+) -> Result<(), ()> {
+    let mut at = 0;
+    while at < replacement.len() {
+        let Some(rel) = replacement[at..].iter().position(|&b| b == b'$') else {
+            return append_bytes(out, &replacement[at..], most);
+        };
+        if rel > 0 {
+            append_bytes(out, &replacement[at..at + rel], most)?;
+            at += rel;
+        }
+        if at + 1 == replacement.len() {
+            return append_bytes(out, b"$", most);
+        }
+        match replacement[at + 1] {
+            b'$' => {
+                append_bytes(out, b"$", most)?;
+                at += 2;
+            }
+            b'&' => {
+                append_bytes(out, matched, most)?;
+                at += 2;
+            }
+            b'`' => {
+                append_bytes(out, &string[..position.min(string.len())], most)?;
+                at += 2;
+            }
+            b'\'' => {
+                let end = (position + matched.len()).min(string.len());
+                append_bytes(out, &string[end..], most)?;
+                at += 2;
+            }
+            _ => {
+                append_bytes(out, b"$", most)?;
+                at += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Polled literal substring search on Latin-1 bytes: the unpolled SWAR fast
+/// path in pieces of 4096 bytes, each counted toward the next poll.
+#[inline]
+fn find_literal_bytes_polled(
+    bytes: &[u8],
+    needle: &[u8],
+    pos: usize,
+    scratch: &oxide_regexp::ScratchCache,
+    poll: &MatchPoll<'_>,
+) -> Result<Option<usize>, ExecError> {
+    const CHUNK: usize = 4096;
+    let nlen = needle.len();
+    if nlen == 0 {
+        scratch.charge(1, poll.search())?;
+        return Ok((pos <= bytes.len()).then_some(pos));
+    }
+    let last_start = match bytes.len().checked_sub(nlen) {
+        Some(last) if pos <= last => last,
+        _ => return Ok(None),
+    };
+    let mut scan = pos;
+    while scan <= last_start {
+        let win_last = last_start.min(scan.saturating_add(CHUNK - 1));
+        let win_end = win_last + nlen;
+        let found = oxide_regexp::find_literal_bytes(&bytes[..win_end], needle, scan);
+        let end = found.map_or(win_end, |found| found + nlen);
+        scratch.charge(end - scan, poll.search())?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        scan = win_last + 1;
+    }
+    Ok(None)
+}
+
+/// The units of the text copied for one step.
+const COPIED: usize = 64;
+
+#[allow(clippy::too_many_arguments)]
+fn replace_stream_latin1(
+    compiled: &CompiledRegExp,
+    bytes: &[u8],
+    repl_bytes: &[u8],
+    global: bool,
+    start_pos: usize,
+    scratch: &mut oxide_regexp::ScratchCache,
+    poll: &MatchPoll<'_>,
+    accumulated: &mut Vec<u8>,
+    most: usize,
+) -> Result<(ReplaceOutcome, Option<usize>), ExecError> {
+    let has_dollar = repl_bytes.contains(&b'$');
+    let need_captures = has_dollar && compiled.capture_count() > 1;
+    let len = bytes.len();
+    accumulated.clear();
+    let mut next_position = 0usize;
+    let mut pos = start_pos;
+    let mut last_end: Option<usize> = None;
+    let mut counted = 0usize;
+
+    // Fast direct streaming path without `ScratchLease` RefCell borrow/drop.
+    if !need_captures {
+        if !has_dollar && let Some(needle) = compiled.exact_literal_latin1_unanchored() {
+            let nlen = needle.len();
+            let repl_empty = repl_bytes.is_empty();
+            while let Some(m_start) = find_literal_bytes_polled(bytes, needle, pos, scratch, poll)?
+            {
+                let m_end = m_start + nlen;
+                if last_end.is_none() {
+                    accumulated.reserve(len);
+                }
+                last_end = Some(m_end);
+                if append_bytes(accumulated, &bytes[next_position..m_start], most).is_err() {
+                    return Ok((ReplaceOutcome::TooLong, last_end));
+                }
+                if !repl_empty && append_bytes(accumulated, repl_bytes, most).is_err() {
+                    return Ok((ReplaceOutcome::TooLong, last_end));
+                }
+                next_position = m_end;
+                let copied = (accumulated.len() - counted) / COPIED;
+                if copied > 0 {
+                    counted = accumulated.len();
+                    scratch.charge(copied, poll.search())?;
+                }
+                if !global {
+                    break;
+                }
+                poll.matched()?;
+                pos = if m_start == m_end { m_end + 1 } else { m_end };
+                if pos > len {
+                    break;
+                }
+            }
+            if last_end.is_none() {
+                return Ok((ReplaceOutcome::Unchanged, None));
+            }
+            if next_position < len
+                && append_bytes(accumulated, &bytes[next_position..], most).is_err()
+            {
+                return Ok((ReplaceOutcome::TooLong, last_end));
+            }
+            return Ok((ReplaceOutcome::OneByte, last_end));
+        }
+
+        let repl_empty = repl_bytes.is_empty();
+        while let Some(range) = scratch.find_latin1_mut(compiled, bytes, pos, poll.search())? {
+            let (m_start, m_end) = (range.start, range.end);
+            if last_end.is_none() {
+                accumulated.reserve(len);
+            }
+            last_end = Some(m_end);
+            if append_bytes(accumulated, &bytes[next_position..m_start], most).is_err() {
+                return Ok((ReplaceOutcome::TooLong, last_end));
+            }
+            if !has_dollar {
+                if !repl_empty && append_bytes(accumulated, repl_bytes, most).is_err() {
+                    return Ok((ReplaceOutcome::TooLong, last_end));
+                }
+            } else if substitution_latin1_no_captures(
+                bytes,
+                m_start,
+                &bytes[m_start..m_end],
+                repl_bytes,
+                accumulated,
+                most,
+            )
+            .is_err()
+            {
+                return Ok((ReplaceOutcome::TooLong, last_end));
+            }
+            next_position = m_end;
+            let copied = (accumulated.len() - counted) / COPIED;
+            if copied > 0 {
+                counted = accumulated.len();
+                scratch.charge(copied, poll.search())?;
+            }
+            if !global {
+                break;
+            }
+            poll.matched()?;
+            pos = if m_start == m_end { m_end + 1 } else { m_end };
+            if pos > len {
+                break;
+            }
+        }
+        if last_end.is_none() {
+            return Ok((ReplaceOutcome::Unchanged, None));
+        }
+        if next_position < len && append_bytes(accumulated, &bytes[next_position..], most).is_err()
+        {
+            return Ok((ReplaceOutcome::TooLong, last_end));
+        }
+        return Ok((ReplaceOutcome::OneByte, last_end));
+    }
+
+    let mut lease = scratch.lease();
+    while lease.exec_latin1(compiled, bytes, pos, poll.search())? {
+        let range = lease.capture(0).unwrap_or(0..0);
+        let (m_start, m_end) = (range.start, range.end);
+        if last_end.is_none() {
+            accumulated.reserve(len);
+        }
+        last_end = Some(m_end);
+        if append_bytes(accumulated, &bytes[next_position..m_start], most).is_err()
+            || substitution_latin1(
+                bytes,
+                m_start,
+                &bytes[m_start..m_end],
+                &lease,
+                repl_bytes,
+                accumulated,
+                most,
+            )
+            .is_err()
+        {
+            return Ok((ReplaceOutcome::TooLong, last_end));
+        }
+        next_position = m_end;
+        let copied = (accumulated.len() - counted) / COPIED;
+        if copied > 0 {
+            counted = accumulated.len();
+            lease.charge(copied, poll.search())?;
+        }
+        if !global {
+            break;
+        }
+        poll.matched()?;
+        pos = if m_start == m_end { m_end + 1 } else { m_end };
+        if pos > len {
+            break;
+        }
+    }
+    if last_end.is_none() {
+        return Ok((ReplaceOutcome::Unchanged, None));
+    }
+    if next_position < len && append_bytes(accumulated, &bytes[next_position..], most).is_err() {
+        return Ok((ReplaceOutcome::TooLong, last_end));
+    }
+    Ok((ReplaceOutcome::OneByte, last_end))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_stream_utf16(
+    compiled: &CompiledRegExp,
+    text: &[u16],
+    repl: &[u16],
+    global: bool,
+    unicode: bool,
+    start_pos: usize,
+    lease: &mut ScratchLease<'_>,
+    poll: &MatchPoll<'_>,
+    most: usize,
+) -> Result<(ReplaceOutcome, Option<usize>), ExecError> {
+    let dollar = u16::from(b'$');
+    let has_dollar = repl.contains(&dollar);
+    let need_captures = has_dollar && compiled.capture_count() > 1;
+    let len = text.len();
+    let mut accumulated: Vec<u16> = Vec::new();
+    let mut next_position = 0usize;
+    let mut pos = start_pos;
+    let mut last_end: Option<usize> = None;
+    let mut counted = 0usize;
+    loop {
+        let (m_start, m_end) = if !need_captures {
+            match lease.find_utf16(compiled, text, pos, poll.search())? {
+                Some(range) => (range.start, range.end),
+                None => break,
+            }
+        } else if lease.exec_utf16(compiled, text, pos, poll.search())? {
+            let range = lease.capture(0).unwrap_or(0..0);
+            (range.start, range.end)
+        } else {
+            break;
+        };
+        if last_end.is_none() {
+            accumulated.reserve(len);
+        }
+        last_end = Some(m_end);
+        if append_u16s(&mut accumulated, &text[next_position..m_start], most).is_err() {
+            return Ok((ReplaceOutcome::TooLong, last_end));
+        }
+        if !has_dollar {
+            if append_u16s(&mut accumulated, repl, most).is_err() {
+                return Ok((ReplaceOutcome::TooLong, last_end));
+            }
+        } else if substitution_utf16(
+            text,
+            m_start,
+            &text[m_start..m_end],
+            lease,
+            repl,
+            &mut accumulated,
+            most,
+        )
+        .is_err()
+        {
+            return Ok((ReplaceOutcome::TooLong, last_end));
+        }
+        next_position = m_end;
+        let copied = (accumulated.len() - counted) / COPIED;
+        if copied > 0 {
+            counted = accumulated.len();
+            lease.charge(copied, poll.search())?;
+        }
+        if !global {
+            break;
+        }
+        poll.matched()?;
+        pos = if m_start == m_end {
+            advance_utf16(text, m_end, unicode)
+        } else {
+            m_end
+        };
+        if pos > len {
+            break;
+        }
+    }
+    if last_end.is_none() {
+        return Ok((ReplaceOutcome::Unchanged, None));
+    }
+    if next_position < len && append_u16s(&mut accumulated, &text[next_position..], most).is_err() {
+        return Ok((ReplaceOutcome::TooLong, last_end));
+    }
+    Ok((ReplaceOutcome::TwoByte(accumulated), last_end))
+}
+
+/// `RegExp.prototype[Symbol.replace]` for a pristine expression with a string
+/// replacement: streams matches directly into a Latin-1 or UTF-16 buffer using
+/// a single `ScratchLease`, avoiding UTF-16 widening/narrowing on one-byte
+/// strings and skipping capture tracking when the replacement has no `$`.
+fn replace_pristine_string(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    string: StringId,
+    flags: RegExpFlags,
+    repl_string: StringId,
+) -> Result<Value, Throw> {
+    let global = flags.contains(RegExpFlags::GLOBAL);
+    let unicode = flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
+    let li_slot = last_index_slot(cx, object);
+    let (moves, start_pos) = if global {
+        match li_slot {
+            Some(slot) => cx.heap.set_slot(object, slot, Value::int32(0)),
+            None => set_last_index(cx, object, Value::int32(0))?,
+        }
+        (true, 0usize)
+    } else {
+        // `ToLength(lastIndex)` may run user JS (and even call `compile`).
+        let start = match li_slot {
+            Some(slot) => {
+                let v = cx.heap.get_slot(object, slot);
+                if let Some(i) = v.as_int32()
+                    && i >= 0
+                {
+                    i as u64
+                } else {
+                    internal::to_length(cx, v)?
+                }
+            }
+            None => last_index(cx, object)?,
+        };
+        let flags_now = flags_of(cx, object);
+        let moves =
+            flags_now.contains(RegExpFlags::GLOBAL) || flags_now.contains(RegExpFlags::STICKY);
+        let start = if moves { start } else { 0 };
+        let len = cx.heap.string_len(string) as u64;
+        if start > len {
+            if moves {
+                set_last_index(cx, object, Value::int32(0))?;
+            }
+            return Ok(Value::string(string));
+        }
+        (moves, start as usize)
+    };
+    let program = cx.heap.header(object).payload;
+    root(cx, Value::string(string));
+    root(cx, Value::string(repl_string));
+    let mut replace_buf = core::mem::take(&mut cx.host.regexp_replace_buf);
+    let mut run = |cx: &mut Cx<'_>, most: usize| {
+        let compiled = cx.heap.regexps.program(program);
+        let (scratch, poll) = matcher(cx.host, cx.heap.vm.interrupted);
+        match (
+            cx.heap.string(string).repr(),
+            cx.heap.string(repl_string).repr(),
+        ) {
+            (StringRepr::OneByte(bytes), StringRepr::OneByte(repl_bytes)) => replace_stream_latin1(
+                compiled,
+                bytes,
+                repl_bytes,
+                global,
+                start_pos,
+                scratch,
+                &poll,
+                &mut replace_buf,
+                most,
+            ),
+            (StringRepr::TwoByte(text), StringRepr::TwoByte(repl)) => replace_stream_utf16(
+                compiled,
+                text,
+                repl,
+                global,
+                unicode,
+                start_pos,
+                &mut scratch.lease(),
+                &poll,
+                most,
+            ),
+            (StringRepr::TwoByte(text), StringRepr::OneByte(repl_bytes)) => {
+                let repl: Vec<u16> = repl_bytes.iter().map(|&b| u16::from(b)).collect();
+                replace_stream_utf16(
+                    compiled,
+                    text,
+                    &repl,
+                    global,
+                    unicode,
+                    start_pos,
+                    &mut scratch.lease(),
+                    &poll,
+                    most,
+                )
+            }
+            (StringRepr::OneByte(bytes), StringRepr::TwoByte(repl)) => {
+                let text: Vec<u16> = bytes.iter().map(|&b| u16::from(b)).collect();
+                replace_stream_utf16(
+                    compiled,
+                    &text,
+                    repl,
+                    global,
+                    unicode,
+                    start_pos,
+                    &mut scratch.lease(),
+                    &poll,
+                    most,
+                )
+            }
+        }
+    };
+    let width = if cx.heap.string_is_one_byte(string) && cx.heap.string_is_one_byte(repl_string) {
+        1
+    } else {
+        2
+    };
+    if cfg!(feature = "gc-stress") {
+        cx.heap.collect();
+    }
+    let room = |cx: &Cx<'_>| (cx.heap.room_to_hold() / width).min(MAX_STRING);
+    let mut most = room(cx);
+    let mut result = run(cx, most);
+    // The heap cap left too little, which a collection may change.
+    if most < MAX_STRING && matches!(result, Ok((ReplaceOutcome::TooLong, _))) {
+        cx.heap.collect();
+        most = room(cx);
+        result = run(cx, most);
+    }
+    let (outcome, last_end) = match result {
+        Ok(pair) => pair,
+        Err(failure) => {
+            if replace_buf.capacity() <= MAX_RETAINED_REPLACE_BUF {
+                replace_buf.clear();
+                cx.host.regexp_replace_buf = replace_buf;
+            }
+            return Err(exec_error(cx, failure));
+        }
+    };
+    if !global && moves {
+        let next = last_end.map_or(Value::int32(0), |end| index_value(end as u64));
+        if let Err(err) = set_last_index(cx, object, next) {
+            if replace_buf.capacity() <= MAX_RETAINED_REPLACE_BUF {
+                replace_buf.clear();
+                cx.host.regexp_replace_buf = replace_buf;
+            }
+            return Err(err);
+        }
+    }
+    let value = match outcome {
+        ReplaceOutcome::Unchanged => Ok(Value::string(string)),
+        ReplaceOutcome::OneByte => string_latin1_slice(cx, &replace_buf),
+        ReplaceOutcome::TwoByte(units) => string_units(cx, &units),
+        ReplaceOutcome::TooLong if most < MAX_STRING => Err(error::out_of_memory(cx)),
+        ReplaceOutcome::TooLong => Err(error::string_too_long(cx)),
+    };
+    if replace_buf.capacity() <= MAX_RETAINED_REPLACE_BUF {
+        replace_buf.clear();
+        cx.host.regexp_replace_buf = replace_buf;
+    }
+    value
+}
+
+/// `RegExp.prototype[Symbol.replace]` for a pristine expression with a
+/// replacement function: collects all matches in one `ScratchLease`, resets
+/// `lastIndex`, then invokes the callback per match.
+fn replace_pristine_functional(
     cx: &mut Cx<'_>,
     object: ObjectId,
     string: StringId,
     flags: RegExpFlags,
     replace_value: Value,
-    replacement: Option<Vec<u16>>,
 ) -> Result<Value, Throw> {
     let global = flags.contains(RegExpFlags::GLOBAL);
     let unicode = flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
+    root(cx, Value::string(string));
+    let mut matches: Vec<Captures> = Vec::new();
     if global {
         set_last_index(cx, object, Value::int32(0))?;
-    }
-    let mut matches = Vec::new();
-    while let Some(found) = builtin_match(cx, object, string)? {
-        let empty = found.captures()[0]
-            .as_ref()
-            .is_none_or(|range| range.is_empty());
-        let captures = found.captures().len();
-        list_entry(cx, matches.len(), match_bytes(captures))?;
+        let program = cx.heap.header(object).payload;
+        let bytes = match usize::from(cx.heap.regexps.program(program).capture_count()) {
+            count if count > INLINE_CAPTURES => count * size_of::<(u32, u32)>(),
+            _ => 0,
+        } + size_of::<Captures>();
+        matches = within_room(cx, bytes, |cx, most| {
+            let compiled = cx.heap.regexps.program(program);
+            let (scratch, poll) = matcher(cx.host, cx.heap.vm.interrupted);
+            let mut lease = scratch.lease();
+            let mut matches: Vec<Captures> = Vec::new();
+            match cx.heap.string(string).repr() {
+                StringRepr::OneByte(bytes) => {
+                    let len = bytes.len();
+                    let mut pos = 0usize;
+                    while lease.exec_latin1(compiled, bytes, pos, poll.search())? {
+                        let found = Captures::from_lease(&lease);
+                        let (m_start, m_end) = found.get(0).unwrap_or((0, 0));
+                        if matches.len() == most {
+                            return Ok(None);
+                        }
+                        matches.push(found);
+                        poll.matched()?;
+                        pos = if m_start == m_end { m_end + 1 } else { m_end };
+                        if pos > len {
+                            break;
+                        }
+                    }
+                }
+                StringRepr::TwoByte(text) => {
+                    let len = text.len();
+                    let mut pos = 0usize;
+                    while lease.exec_utf16(compiled, text, pos, poll.search())? {
+                        let found = Captures::from_lease(&lease);
+                        let (m_start, m_end) = found.get(0).unwrap_or((0, 0));
+                        if matches.len() == most {
+                            return Ok(None);
+                        }
+                        matches.push(found);
+                        poll.matched()?;
+                        pos = if m_start == m_end {
+                            advance_utf16(text, m_end, unicode)
+                        } else {
+                            m_end
+                        };
+                        if pos > len {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(Some(matches))
+        })?;
+    } else if let Some(found) = builtin_match(cx, object, string)? {
         matches.push(found);
-        if !global {
-            break;
-        }
-        if empty {
-            advance_empty(cx, object, string, unicode)?;
-        }
     }
     if matches.is_empty() {
         return Ok(Value::string(string));
     }
-    // A replacement without `$` is copied as is.
-    let literal = replacement
-        .as_ref()
-        .filter(|replacement| !replacement.contains(&u16::from(b'$')));
-    // The subject's units, for a `$` substitution only; the rest copies from
-    // the subject where it lies.
-    let text = match (&replacement, literal) {
-        (Some(_), None) => Some(units(cx, string)?),
-        _ => None,
-    };
+    building(cx, |cx| {
+        replace_by_calls(cx, string, &matches, replace_value)
+    })
+}
+
+/// The subject with each match replaced by what `replace_value` returns for
+/// it, within [`building`].
+fn replace_by_calls(
+    cx: &mut Cx<'_>,
+    string: StringId,
+    matches: &[Captures],
+    replace_value: Value,
+) -> Result<Value, Throw> {
+    hold_list(cx, matches)?;
     let subject_len = cx.heap.string_len(string);
     let mut accumulated = Joined::with_capacity(subject_len);
     let mut growth = Growth::new();
     let mut next_position = 0usize;
-    // A callback's arguments, refilled for each match.
+    // The callback's arguments, refilled for each match.
     let mut args = Vec::new();
     for found in matches {
         error::step(cx)?;
         growth.check(cx, &accumulated)?;
-        let captures = found.captures();
-        let range = captures[0].clone().unwrap_or(0..0);
-        if let Some(literal) = literal {
-            if range.start >= next_position {
-                accumulated.push_subject(cx, string, next_position..range.start);
-                accumulated.push_units(literal);
-                next_position = range.end;
-            }
-            continue;
+        let (m_start, m_end) = found.get(0).unwrap_or((0, 0));
+        let mark = cx.heap.roots().mark();
+        args.clear();
+        for &(cap_start, cap_end) in found.as_slice() {
+            let value = if cap_start != u32::MAX {
+                substring_value(cx, string, cap_start as usize, cap_end as usize)?
+            } else {
+                Value::UNDEFINED
+            };
+            root(cx, value);
+            args.push(value);
         }
-        let replaced: Vec<u16> = match (&replacement, &text) {
-            (Some(replacement), Some(text)) => {
-                let capture_units: Vec<Option<Vec<u16>>> = captures[1..]
-                    .iter()
-                    .map(|capture| capture.as_ref().map(|range| text[range.clone()].to_vec()))
-                    .collect();
-                substitute_with_groups(
-                    cx,
-                    text,
-                    range.start,
-                    &text[range.clone()],
-                    &capture_units,
-                    None,
-                    replacement,
-                )?
-            }
-            _ => {
-                let mark = cx.heap.roots().mark();
-                args.clear();
-                for capture in captures {
-                    let value = match capture {
-                        Some(range) => substring_value(cx, string, range.start, range.end)?,
-                        None => Value::UNDEFINED,
-                    };
-                    root(cx, value);
-                    args.push(value);
-                }
-                args.push(index_value(range.start as u64));
-                args.push(Value::string(string));
-                let value = crate::vm::call(cx, replace_value, Value::UNDEFINED, &args);
-                cx.heap.roots().truncate(mark);
-                let value = to_string_id(cx, value?)?;
-                if range.start >= next_position {
-                    accumulated.push_subject(cx, string, next_position..range.start);
-                    accumulated.push_string(cx, value);
-                    next_position = range.end;
-                }
-                continue;
-            }
-        };
-        error::work(cx, replaced.len())?;
-        if range.start >= next_position {
-            accumulated.push_subject(cx, string, next_position..range.start);
-            accumulated.push_units(&replaced);
-            next_position = range.end;
+        args.push(index_value(m_start as u64));
+        args.push(Value::string(string));
+        let value = crate::vm::call(cx, replace_value, Value::UNDEFINED, &args);
+        cx.heap.roots().truncate(mark);
+        let value = to_string_id(cx, value?)?;
+        error::work(cx, cx.heap.string_len(value))?;
+        if m_start >= next_position {
+            accumulated.push_subject(cx, string, next_position..m_start);
+            accumulated.push_string(cx, value);
+            next_position = m_end;
         }
     }
     if next_position < subject_len {
         accumulated.push_subject(cx, string, next_position..subject_len);
     }
     growth.finish(cx, accumulated)
-}
-
-/// The bytes of a kept [`RegExpMatch`] of `captures` ranges.
-fn match_bytes(captures: usize) -> usize {
-    size_of::<RegExpMatch>() + captures * size_of::<Option<core::ops::Range<usize>>>()
 }
 
 /// `GetSubstitution` with a `groups` object read for `$<name>`.
@@ -1544,11 +3071,30 @@ fn substitute_with_groups(
     })
 }
 
+fn symbol_search_pristine(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    string: StringId,
+) -> Result<Value, Throw> {
+    // On a pristine RegExp, saving `lastIndex`, setting it to 0, running
+    // intrinsic `exec` at 0, and restoring `lastIndex` has net identity on
+    // `lastIndex` and never calls user JS.
+    let program = cx.heap.header(object).payload;
+    match run_span(cx, program, string, 0)? {
+        Some((start, _)) => Ok(Value::int32(start as i32)),
+        None => Ok(Value::int32(-1)),
+    }
+}
+
 /// `RegExp.prototype[Symbol.search](string)`.
 pub(super) fn symbol_search(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let object = this_object(cx, &site)?;
     let string = site.arg(cx, 0);
     let string = to_string_id(cx, string)?;
+    refresh_flag_cache(cx);
+    if pristine_exec_only(cx, object) {
+        return symbol_search_pristine(cx, object, string);
+    }
     let key = Names::key(cx.realm.names.last_index);
     let previous = internal::get_property(cx, object, key)?;
     root(cx, previous);
@@ -1567,6 +3113,175 @@ pub(super) fn symbol_search(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Th
     }
 }
 
+fn symbol_split_pristine(
+    cx: &mut Cx<'_>,
+    object: ObjectId,
+    string: StringId,
+    flags: RegExpFlags,
+    limit: usize,
+) -> Result<Value, Throw> {
+    if limit == 0 {
+        return internal::array_create(cx, 0).map(Value::object);
+    }
+    let unicode = flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
+    let program = cx.heap.header(object).payload;
+    let size = cx.heap.string_len(string);
+    if size == 0 {
+        let matched = run_span(cx, program, string, 0)?.is_some();
+        return if matched {
+            internal::array_create(cx, 0).map(Value::object)
+        } else {
+            internal::array_from_list(cx, &[Value::string(string)]).map(Value::object)
+        };
+    }
+    root(cx, Value::string(string));
+    let captures = usize::from(cx.heap.regexps.program(program).capture_count());
+    let has_captures = captures > 1;
+    let (mut spans, p) = within_room(cx, size_of::<Option<(usize, usize)>>(), |cx, most| {
+        let compiled = cx.heap.regexps.program(program);
+        let (scratch, poll) = matcher(cx.host, cx.heap.vm.interrupted);
+        let mut lease = scratch.lease();
+        let mut spans: Vec<Option<(usize, usize)>> = Vec::new();
+        let (mut p, mut q) = (0usize, 0usize);
+        match cx.heap.string(string).repr() {
+            StringRepr::OneByte(bytes) => {
+                while q < size {
+                    poll.matched()?;
+                    let (m_start, m_end) = if !has_captures {
+                        match lease.find_latin1_fast(compiled, bytes, q, poll.search())? {
+                            Some(range) => (range.start, range.end),
+                            None => break,
+                        }
+                    } else if lease.exec_latin1(compiled, bytes, q, poll.search())? {
+                        let range = lease.capture(0).unwrap_or(0..0);
+                        (range.start, range.end)
+                    } else {
+                        break;
+                    };
+                    q = m_start;
+                    if q >= size {
+                        break;
+                    }
+                    let end = m_end.min(size);
+                    if end == p {
+                        q += 1;
+                        continue;
+                    }
+                    if spans.len() + captures > most {
+                        return Ok(None);
+                    }
+                    spans.push(Some((p, q)));
+                    if spans.len() == limit {
+                        break;
+                    }
+                    p = end;
+                    if has_captures {
+                        for index in 1..lease.capture_count() {
+                            spans.push(lease.capture(index).map(|r| (r.start, r.end)));
+                            if spans.len() == limit {
+                                break;
+                            }
+                        }
+                        if spans.len() == limit {
+                            break;
+                        }
+                    }
+                    q = p;
+                }
+            }
+            StringRepr::TwoByte(units) => {
+                while q < size {
+                    poll.matched()?;
+                    let (m_start, m_end) = if !has_captures {
+                        match lease.find_utf16(compiled, units, q, poll.search())? {
+                            Some(range) => (range.start, range.end),
+                            None => break,
+                        }
+                    } else if lease.exec_utf16(compiled, units, q, poll.search())? {
+                        let range = lease.capture(0).unwrap_or(0..0);
+                        (range.start, range.end)
+                    } else {
+                        break;
+                    };
+                    q = m_start;
+                    if q >= size {
+                        break;
+                    }
+                    let end = m_end.min(size);
+                    if end == p {
+                        q = advance_utf16(units, q, unicode);
+                        continue;
+                    }
+                    if spans.len() + captures > most {
+                        return Ok(None);
+                    }
+                    spans.push(Some((p, q)));
+                    if spans.len() == limit {
+                        break;
+                    }
+                    p = end;
+                    if has_captures {
+                        for index in 1..lease.capture_count() {
+                            spans.push(lease.capture(index).map(|r| (r.start, r.end)));
+                            if spans.len() == limit {
+                                break;
+                            }
+                        }
+                        if spans.len() == limit {
+                            break;
+                        }
+                    }
+                    q = p;
+                }
+            }
+        }
+        Ok(Some((spans, p)))
+    })?;
+    if spans.len() < limit {
+        spans.push(Some((p, size)));
+    }
+    building(cx, |cx| {
+        hold_list(cx, &spans)?;
+        let prototype = cx.realm.intrinsic(Intrinsic::ArrayPrototype);
+        let array = cx
+            .heap
+            .alloc_array(Some(prototype), spans.len() as u32)
+            .map_err(|error| error::heap_error(cx, error))?;
+        root(cx, Value::object(array));
+        for span in spans {
+            error::step(cx)?;
+            let value = match span {
+                Some((start, end)) => substring_value(cx, string, start, end)?,
+                None => Value::UNDEFINED,
+            };
+            cx.heap
+                .push_element(array, value)
+                .map_err(|error| error::heap_error(cx, error))?;
+        }
+        Ok(Value::object(array))
+    })
+}
+
+/// Converts `limit` to `u32` without running JS, throwing, or triggering GC.
+/// Returns `None` for any value whose `ToUint32` conversion may invoke user
+/// code or throw (objects, symbols, bigints, strings).
+#[inline]
+fn pure_uint32_limit(value: Value) -> Option<usize> {
+    if value.is_undefined() {
+        Some(u32::MAX as usize)
+    } else if let Some(n) = value.as_int32() {
+        Some(n as u32 as usize)
+    } else if value.is_double() {
+        Some(crate::vm::number::to_uint32(f64::from_bits(value.bits())) as usize)
+    } else if let Some(b) = value.as_bool() {
+        Some(usize::from(b))
+    } else if value.is_null() {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 /// `RegExp.prototype[Symbol.split](string, limit)`.
 pub(super) fn symbol_split(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     building(cx, |cx| split_growing(cx, site))
@@ -1577,22 +3292,45 @@ fn split_growing(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let string = site.arg(cx, 0);
     let string = to_string_id(cx, string)?;
     root(cx, Value::string(string));
+    let limit_value = site.arg(cx, 1);
+    let pure_limit = pure_uint32_limit(limit_value);
+    let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
+    refresh_flag_cache(cx);
+    let pristine_before_flags = flag_cache(cx).is_some_and(|cache| {
+        let heap = &*cx.heap;
+        let header = heap.header(object);
+        header.kind == ObjectKind::RegExp
+            && Some(header.shape) == cx.realm.regexp_instance_shape.get().map(|(shape, _)| shape)
+            && heap.prototype_of(object) == Some(prototype)
+            && cache.is_proto_pristine(heap, prototype)
+    });
+    if let Some(limit) = pure_limit
+        && pristine_before_flags
+    {
+        let compiled = cx.heap.regexps.program(cx.heap.header(object).payload);
+        let flags = compiled.flags();
+        if compiled.group_names().is_none() && !flags.contains(RegExpFlags::STICKY) {
+            return symbol_split_pristine(cx, object, string, flags, limit);
+        }
+    }
     let mut flags = flags_text(cx, object)?;
     let unicode = has(&flags, b'u') || has(&flags, b'v');
-    // A non-sticky original searches for the next match where the sticky
-    // splitter would try each position.
-    refresh_flag_cache(cx);
-    let searcher = match cx.realm.regexp_flags.get() {
-        Some(cache) if !has(&flags, b'y') && pristine_flags(cx, object, &cache).is_some() => {
-            Some(cx.heap.header(object).payload)
-        }
-        _ => None,
+    // Only elide the independent sticky splitter when `object` and
+    // `RegExp.prototype` (`exec`, `flags`, and all 8 flag getters) were
+    // ALREADY pristine before `flags_text` ran (so a custom `flags` getter
+    // that restores the original descriptor and returns different flags cannot
+    // reuse `object`'s original program) and `limit` cannot execute user JS.
+    let searcher = if pristine_before_flags && pure_limit.is_some() && !has(&flags, b'y') {
+        Some(cx.heap.header(object).payload)
+    } else {
+        None
     };
     if !has(&flags, b'y') {
         flags.push(u16::from(b'y'));
     }
-    // The splitter of a pristine expression is unobservable: the search
-    // uses the expression's own program.
+    // Construct and GC-root an independent sticky splitter BEFORE converting
+    // `limit`, so re-entrant `limit.valueOf()` cannot mutate the splitter's
+    // pattern/flags, observe `this === object`, or invalidate a raw program ID.
     let splitter = if searcher.is_some() {
         object
     } else {
@@ -1608,12 +3346,10 @@ fn split_growing(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         root(cx, splitter);
         splitter.as_object().expect("a RegExp")
     };
-    let limit = site.arg(cx, 1);
-    let limit = if limit.is_undefined() {
-        u32::MAX
-    } else {
-        crate::vm::number::to_uint32(ops::to_number(cx, limit)?)
-    } as usize;
+    let limit = match pure_limit {
+        Some(limit) => limit,
+        None => crate::vm::number::to_uint32(ops::to_number(cx, limit_value)?) as usize,
+    };
     let mut parts: Vec<Value> = Vec::new();
     if limit == 0 {
         return internal::array_from_list(cx, &parts).map(Value::object);
@@ -1621,7 +3357,7 @@ fn split_growing(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let size = cx.heap.string_len(string);
     if size == 0 {
         let matched = match searcher {
-            Some(searcher) => run(cx, searcher, string, 0)?.is_some(),
+            Some(searcher) => run_span(cx, searcher, string, 0)?.is_some(),
             None => !regexp_exec(cx, splitter, string)?.is_null(),
         };
         if !matched {
@@ -1644,10 +3380,10 @@ fn split_growing(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
         let (end, captures) = if fast {
             let program = cx.heap.header(splitter).payload;
             let found = match searcher {
-                Some(searcher) => match run(cx, searcher, string, q)? {
+                Some(searcher) => match run_captures(cx, searcher, string, q)? {
                     Some(found) => {
                         // The sticky attempts before the match all fail.
-                        q = found.capture(0).map_or(q, |range| range.start);
+                        q = found.get(0).map_or(q, |(start, _)| start);
                         if q >= size {
                             break 'split;
                         }
@@ -1655,16 +3391,17 @@ fn split_growing(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
                     }
                     None => break 'split,
                 },
-                None => run(cx, program, string, q)?,
+                None => run_captures(cx, program, string, q)?,
             };
             match found {
-                Some(found) if found.capture(0).is_some_and(|range| range.start == q) => {
-                    let end = found.capture(0).map_or(q, |range| range.end).min(size);
+                Some(found) if found.get(0).is_some_and(|(start, _)| start == q) => {
+                    let end = found.get(0).map_or(q, |(_, end)| end).min(size);
                     let mut captures = Vec::new();
-                    for capture in &found.captures()[1..] {
-                        let value = match capture {
-                            Some(range) => substring_value(cx, string, range.start, range.end)?,
-                            None => Value::UNDEFINED,
+                    for &(cap_start, cap_end) in &found.as_slice()[1..] {
+                        let value = if cap_start != u32::MAX {
+                            substring_value(cx, string, cap_start as usize, cap_end as usize)?
+                        } else {
+                            Value::UNDEFINED
                         };
                         root(cx, value);
                         captures.push(value);
@@ -1738,7 +3475,7 @@ fn split_growing(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
 pub(crate) fn delegate(
     cx: &mut Cx<'_>,
     site: &CallSite,
-    symbol: crate::SymbolId,
+    protocol: RegExpProtocol,
     args: &[Value],
 ) -> Result<Option<Value>, Throw> {
     let this = site.this(cx);
@@ -1748,39 +3485,72 @@ pub(crate) fn delegate(
     // Only an object's method is consulted (a primitive's prototype is
     // not, as of ES2025).
     let argument = site.arg(cx, 0);
-    if argument.as_object().is_none() {
+    let Some(arg_object) = argument.as_object() else {
         return Ok(None);
-    }
-    // An unmodified instance over an unmodified prototype: the method is
-    // the prototype's slot.
+    };
     refresh_flag_cache(cx);
-    let cached = cx.realm.regexp_flags.get().and_then(|cache| {
-        let object = argument.as_object()?;
-        let heap = &*cx.heap;
-        let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
-        let (_, slot) = cache
-            .symbol_slots
-            .iter()
-            .find(|(known, _)| *known == symbol)?;
-        (last_index_slot(cx, object).is_some()
-            && heap.prototype_of(object) == Some(prototype)
-            && heap.shape_of(prototype) == cache.shape)
-            .then(|| heap.get_slot(prototype, *slot))
-    });
-    let method = match cached {
-        Some(method) if ops::is_callable(cx.heap, method) => method,
-        _ => {
-            let key = WellKnown::key(symbol);
-            let Some(method) = internal::get_method(cx, argument, key)? else {
-                return Ok(None);
-            };
-            method
+    let heap = &*cx.heap;
+    let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
+    let header = heap.header(arg_object);
+    if header.kind == ObjectKind::RegExp
+        && Some(header.shape) == cx.realm.regexp_instance_shape.get().map(|(shape, _)| shape)
+        && heap.prototype_of(arg_object) == Some(prototype)
+        && let Some(cache) = flag_cache(cx)
+        && heap.shape_of(prototype) == cache.shape
+    {
+        let (_, slot, intrinsic_method) = cache.symbol_slots[protocol as usize];
+        let proto_slots = heap.slots_slice(prototype);
+        let method = proto_slots[slot as usize];
+        if method == Value::object(intrinsic_method)
+            && let Some(this_str) = this.as_string()
+            && cache.proto_is_pristine(proto_slots)
+        {
+            let compiled = heap.regexps.program(header.payload);
+            if compiled.group_names().is_none() {
+                let flags = compiled.flags();
+                #[cfg(any(feature = "ic-stats", debug_assertions))]
+                count_pristine(cx);
+                match protocol {
+                    RegExpProtocol::Replace if args.len() == 1 && args[0].as_string().is_some() => {
+                        return replace_pristine_string(
+                            cx,
+                            arg_object,
+                            this_str,
+                            flags,
+                            args[0].as_string().unwrap(),
+                        )
+                        .map(Some);
+                    }
+                    RegExpProtocol::Split
+                        if !flags.contains(RegExpFlags::STICKY) && args.len() == 1 =>
+                    {
+                        if let Some(limit) = pure_uint32_limit(args[0]) {
+                            return symbol_split_pristine(cx, arg_object, this_str, flags, limit)
+                                .map(Some);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
+        if ops::is_callable(cx.heap, method) {
+            root(cx, method);
+            debug_assert!(args.len() <= 2);
+            let mut call_args = [this, Value::UNDEFINED, Value::UNDEFINED];
+            call_args[1..1 + args.len()].copy_from_slice(args);
+            return crate::vm::call(cx, method, argument, &call_args[..1 + args.len()]).map(Some);
+        }
+    }
+    let symbol = protocol.symbol(&cx.realm.symbols);
+    let key = WellKnown::key(symbol);
+    let Some(method) = internal::get_method(cx, argument, key)? else {
+        return Ok(None);
     };
     root(cx, method);
-    let mut call_args = vec![this];
-    call_args.extend_from_slice(args);
-    crate::vm::call(cx, method, argument, &call_args).map(Some)
+    debug_assert!(args.len() <= 2);
+    let mut call_args = [this, Value::UNDEFINED, Value::UNDEFINED];
+    call_args[1..1 + args.len()].copy_from_slice(args);
+    crate::vm::call(cx, method, argument, &call_args[..1 + args.len()]).map(Some)
 }
 
 /// `String.prototype.match`, `matchAll` (`global`) and `search` (22.1.3.13,
@@ -1792,7 +3562,7 @@ pub(crate) fn delegate(
 pub(crate) fn string_match(
     cx: &mut Cx<'_>,
     site: &CallSite,
-    symbol: crate::SymbolId,
+    protocol: RegExpProtocol,
     global: bool,
 ) -> Result<Value, Throw> {
     let this = site.this(cx);
@@ -1800,10 +3570,49 @@ pub(crate) fn string_match(
         return Err(error::type_error(cx, "cannot convert to object"));
     }
     let argument = site.arg(cx, 0);
+    let symbol = protocol.symbol(&cx.realm.symbols);
     let key = WellKnown::key(symbol);
     if let Some(object) = argument.as_object() {
         if global {
             check_global_flag(cx, object)?;
+        }
+        if !global {
+            refresh_flag_cache(cx);
+            let heap = &*cx.heap;
+            let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
+            let header = heap.header(object);
+            if header.kind == ObjectKind::RegExp
+                && Some(header.shape)
+                    == cx.realm.regexp_instance_shape.get().map(|(shape, _)| shape)
+                && heap.prototype_of(object) == Some(prototype)
+                && let Some(cache) = flag_cache(cx)
+                && heap.shape_of(prototype) == cache.shape
+            {
+                let (_, slot, intrinsic_method) = cache.symbol_slots[protocol as usize];
+                let proto_slots = heap.slots_slice(prototype);
+                let method = proto_slots[slot as usize];
+                if method == Value::object(intrinsic_method)
+                    && let Some(this_str) = this.as_string()
+                {
+                    match protocol {
+                        RegExpProtocol::Match if cache.proto_is_pristine(proto_slots) => {
+                            let compiled = heap.regexps.program(header.payload);
+                            if compiled.group_names().is_none() {
+                                let flags = compiled.flags();
+                                return symbol_match_pristine(cx, object, this_str, flags);
+                            }
+                        }
+                        RegExpProtocol::Search if cache.proto_exec_is_pristine(proto_slots) => {
+                            return symbol_search_pristine(cx, object, this_str);
+                        }
+                        _ => {}
+                    }
+                }
+                if ops::is_callable(cx.heap, method) {
+                    root(cx, method);
+                    return crate::vm::call(cx, method, argument, &[this]);
+                }
+            }
         }
         if let Some(method) = internal::get_method(cx, argument, key)? {
             root(cx, method);
@@ -1849,4 +3658,122 @@ pub(crate) fn check_global_flag(cx: &mut Cx<'_>, object: ObjectId) -> Result<(),
         return Err(error::type_error(cx, "regexp must have the 'g' flag"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{Runtime, RuntimeConfig};
+
+    #[test]
+    fn regexp_flag_cache_roots_cached_objects_and_prototype_shape_across_gc() {
+        let mut runtime = Runtime::with_config(RuntimeConfig::default()).unwrap();
+        let prototype = runtime.realm().intrinsic(Intrinsic::RegExpPrototype);
+        assert!(!runtime.heap.is_dictionary(prototype));
+        let cache = *runtime
+            .realm()
+            .regexp_flags
+            .get()
+            .expect("RegExpFlagCache installed");
+        assert_eq!(cache.shape, runtime.heap.shape_of(prototype));
+        assert_eq!(runtime.heap.regexp_shapes[2], Some(cache.shape));
+
+        let mut cached_ids = Vec::with_capacity(15);
+        for &(slot, id) in &cache.pristine_slots {
+            cached_ids.push(id);
+            runtime.heap.set_slot(prototype, slot, Value::UNDEFINED);
+        }
+        for &(_, slot, id) in &cache.symbol_slots {
+            cached_ids.push(id);
+            runtime.heap.set_slot(prototype, slot, Value::NULL);
+        }
+
+        // Force RegExp.prototype off its original shape (transition + delete -> dictionary).
+        let extra_key = runtime.heap.property_key("temp_gc_probe").unwrap();
+        runtime
+            .heap
+            .add_property(
+                prototype,
+                extra_key,
+                PropertyFlags::data(true, true, true),
+                Value::int32(1),
+            )
+            .unwrap();
+        assert_ne!(runtime.heap.shape_of(prototype), cache.shape);
+        let _ = runtime.heap.delete_property(prototype, extra_key).unwrap();
+        assert!(runtime.heap.is_dictionary(prototype));
+        assert_ne!(runtime.heap.shape_of(prototype), cache.shape);
+
+        // Collect twice (clearing even gc-stress quarantine) and verify heap invariants.
+        runtime.heap.collect();
+        runtime.heap.collect();
+        runtime.heap.verify();
+
+        // Both the cached prototype ShapeId and all 15 cached intrinsic ObjectIds must stay live.
+        assert!(
+            runtime.heap.shapes.is_live(cache.shape.0),
+            "cached RegExp.prototype ShapeId must remain rooted across GC"
+        );
+        for &id in &cached_ids {
+            assert!(
+                runtime.heap.is_live(Value::object(id)),
+                "cached intrinsic ObjectId {id:?} must remain rooted across GC"
+            );
+        }
+
+        // Fresh function and shape allocations must never collide with any cached ID.
+        let mark = runtime.heap.roots().mark();
+        for i in 0..64u32 {
+            let func = runtime.heap.alloc_function(None, None).unwrap();
+            runtime.heap.roots().push(Value::object(func));
+            assert!(
+                !cached_ids.contains(&func),
+                "newly allocated JS function collided with cached intrinsic ObjectId {func:?}"
+            );
+            let obj = runtime
+                .heap
+                .alloc_object(ObjectKind::Ordinary, None, 0)
+                .unwrap();
+            runtime.heap.roots().push(Value::object(obj));
+            let key = runtime.heap.property_key(&format!("probe_{i}")).unwrap();
+            runtime
+                .heap
+                .add_property(
+                    obj,
+                    key,
+                    PropertyFlags::data(true, true, true),
+                    Value::int32(i as i32),
+                )
+                .unwrap();
+            assert_ne!(
+                runtime.heap.shape_of(obj),
+                cache.shape,
+                "newly allocated ShapeId collided with cached RegExp.prototype ShapeId"
+            );
+        }
+        runtime.heap.roots().truncate(mark);
+        runtime.heap.collect();
+        runtime.heap.verify();
+    }
+
+    #[test]
+    fn regexp_flag_cache_disables_raw_slot_shortcuts_for_dictionary_prototype() {
+        let mut runtime = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        let prototype = runtime.realm().intrinsic(Intrinsic::RegExpPrototype);
+        assert!(runtime.heap.is_dictionary(prototype));
+        let cache = *runtime
+            .realm()
+            .regexp_flags
+            .get()
+            .expect("RegExpFlagCache installed");
+        assert_eq!(
+            cache.shape,
+            crate::value::ShapeId(crate::heap::object::NONE)
+        );
+        assert_eq!(runtime.heap.regexp_shapes[2], None);
+        assert_ne!(runtime.heap.shape_of(prototype), cache.shape);
+        runtime.heap.collect();
+        runtime.heap.collect();
+        runtime.heap.verify();
+    }
 }

@@ -147,6 +147,8 @@ pub struct Heap {
     pub(crate) values: ValueHeap,
     pub(crate) payloads: PayloadArenas,
     pub(crate) atoms: AtomTable,
+    /// Direct cache of live 1-byte ASCII atoms (`0..128`), cleared when swept.
+    pub(crate) ascii_atoms: [u32; 128],
     /// What [`Heap::intern`] does with the atoms it returns.
     pub(crate) atom_mode: AtomMode,
     /// While set, a new atom goes in the process's shared table
@@ -204,17 +206,13 @@ pub struct Heap {
     /// `callee`), sloppy then strict: learned from the first of each and
     /// marked as roots.
     pub(crate) arguments_shapes: [Option<ShapeId>; 2],
-    /// The shape of a fresh `%RegExp%` instance (only `lastIndex`) and the
-    /// slot of `lastIndex`: learned from the first and marked as a root, so
-    /// the fast paths that compare an instance's shape with it hold after
-    /// every instance has been collected.
-    pub(crate) regexp_instance_shape: Option<(ShapeId, u32)>,
-    /// The atoms of the one-unit Latin-1 strings, indexed by the unit: made
-    /// as each is first asked for ([`Heap::unit_string`]) and marked as
-    /// roots, so `charAt`, `s[i]`, `split("")` and one-character matches
-    /// find theirs with no hashing or allocation. Boxed and made on first
-    /// use, so a runtime that never asks costs one pointer.
-    pub(crate) unit_strings: Option<Box<[Option<StringId>; 256]>>,
+    /// Cached shapes for RegExp instances (`lastIndex`), RegExp match arrays
+    /// (`index`, `input`, `groups`), and pristine `%RegExp.prototype%`:
+    /// learned lazily or at install and marked as roots.
+    pub(crate) regexp_shapes: [Option<ShapeId>; 3],
+    /// Every shape of a `%RegExp.prototype%` a realm's flag cache holds for,
+    /// marked as roots so that its id never names another shape.
+    pub(crate) regexp_proto_shapes: Vec<ShapeId>,
     /// The job queue: roots until each runs.
     pub(crate) jobs: alloc::collections::VecDeque<crate::vm::jobs::Job>,
 }
@@ -266,6 +264,7 @@ impl Heap {
             values: ValueHeap::new(),
             payloads: PayloadArenas::default(),
             atoms: AtomTable::default(),
+            ascii_atoms: [NONE; 128],
             atom_mode: AtomMode::Pin,
             share_atoms: false,
             pinned_prefix: 0,
@@ -287,8 +286,8 @@ impl Heap {
             pending_closure_shapes: [None; CLOSURE_SHAPES],
             native_names: Vec::new(),
             arguments_shapes: [None; 2],
-            regexp_instance_shape: None,
-            unit_strings: None,
+            regexp_shapes: [None; 3],
+            regexp_proto_shapes: Vec::new(),
             jobs: alloc::collections::VecDeque::new(),
         };
         let cell = heap
@@ -862,6 +861,165 @@ impl Heap {
             0,
             Need::default(),
         )
+    }
+
+    /// A dense array with pre-sized `slot_capacity` and `element_capacity`,
+    /// initialized to `length` `undefined` elements (no holes), with `shape`
+    /// and `slot_values` applied directly.
+    pub(crate) fn alloc_array_with_shape(
+        &mut self,
+        prototype: Option<ObjectId>,
+        shape: ShapeId,
+        slot_values: &[Value],
+        length: u32,
+    ) -> Result<ObjectId, HeapError> {
+        let slot_capacity = slot_values.len() as u32;
+        let need = Need {
+            objects: 1,
+            shapes: 0,
+            values: [slot_capacity, length],
+            ..Need::default()
+        };
+        let mut keep = [Value::UNDEFINED; 4];
+        keep[0] = prototype.map_or(Value::UNDEFINED, Value::object);
+        let keep_len = 1 + slot_values.len().min(3);
+        keep[1..keep_len].copy_from_slice(&slot_values[..keep_len - 1]);
+        self.safepoint(&need, &keep[..keep_len])?;
+        let slots = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
+        let elements = self.values.alloc(length, &mut self.gc.room);
+        self.values.slice_mut(slots)[..slot_values.len()].copy_from_slice(slot_values);
+        self.values.slice_mut(elements)[..length as usize].fill(Value::UNDEFINED);
+        let header = ObjectHeader::new(
+            ObjectKind::Array,
+            shape,
+            slots,
+            elements,
+            length,
+            flags::EXTENSIBLE,
+        );
+        Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
+    }
+
+    /// A dense array with pre-sized `slot_values` and initialized `elements`
+    /// slice (e.g. single-capture `RegExp.prototype.exec` match array).
+    pub(crate) fn alloc_array_with_shape_elements(
+        &mut self,
+        prototype: Option<ObjectId>,
+        shape: ShapeId,
+        slot_values: &[Value],
+        elem_values: &[Value],
+    ) -> Result<ObjectId, HeapError> {
+        let slot_capacity = slot_values.len() as u32;
+        let length = elem_values.len() as u32;
+        let need = Need {
+            objects: 1,
+            shapes: 0,
+            values: [slot_capacity, length],
+            ..Need::default()
+        };
+        let mut keep = [Value::UNDEFINED; 6];
+        keep[0] = prototype.map_or(Value::UNDEFINED, Value::object);
+        let mut keep_len = 1;
+        let sc = slot_values.len().min(3);
+        keep[keep_len..keep_len + sc].copy_from_slice(&slot_values[..sc]);
+        keep_len += sc;
+        let ec = elem_values.len().min(2);
+        keep[keep_len..keep_len + ec].copy_from_slice(&elem_values[..ec]);
+        keep_len += ec;
+        self.safepoint(&need, &keep[..keep_len])?;
+        let slots = self.values.alloc_slots(slot_capacity, &mut self.gc.room);
+        let elements = self.values.alloc(length, &mut self.gc.room);
+        self.values.slice_mut(slots)[..slot_values.len()].copy_from_slice(slot_values);
+        self.values.slice_mut(elements)[..elem_values.len()].copy_from_slice(elem_values);
+        let header = ObjectHeader::new(
+            ObjectKind::Array,
+            shape,
+            slots,
+            elements,
+            length,
+            flags::EXTENSIBLE,
+        );
+        Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
+    }
+
+    /// Overwrites an already-initialized dense element (`index < length`,
+    /// non-empty) of a freshly allocated array.
+    #[inline]
+    pub(crate) fn set_dense_element_existing(&mut self, array: ObjectId, index: u32, value: Value) {
+        debug_assert!(!value.is_empty());
+        let header = self.objects.get(array.0);
+        debug_assert_eq!(header.kind, ObjectKind::Array);
+        debug_assert!(index < header.payload);
+        let elements = header.elements();
+        debug_assert!(index < elements.len);
+        self.values.set(elements, index, value);
+    }
+
+    /// A `RegExp` object allocated directly with a cached instance shape
+    /// (`lastIndex` at slot 0, value `0`) and an already-rooted `payload`.
+    #[inline]
+    pub(crate) fn alloc_regexp_with_shape_payload(
+        &mut self,
+        prototype: ObjectId,
+        shape: ShapeId,
+        payload: u32,
+    ) -> Result<ObjectId, HeapError> {
+        let need = Need {
+            objects: 1,
+            shapes: 0,
+            values: [1, 0],
+            ..Need::default()
+        };
+        self.safepoint(&need, &[Value::object(prototype)])?;
+        let slots = self.values.alloc_slots(1, &mut self.gc.room);
+        self.values.set(slots, 0, Value::int32(0));
+        let header = ObjectHeader::new(
+            ObjectKind::RegExp,
+            shape,
+            slots,
+            Range::EMPTY,
+            payload,
+            flags::EXTENSIBLE,
+        );
+        Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
+    }
+
+    /// Borrow an object's property slot slice directly (avoids repeated
+    /// header lookups when validating multiple slots on a known shape).
+    #[inline]
+    pub(crate) fn slots_slice(&self, object: ObjectId) -> &[Value] {
+        self.values.slice(self.objects.get(object.0).slots())
+    }
+
+    /// A `RegExp` object allocated directly with a cached instance shape
+    /// (`lastIndex` at slot 0, value `0`) and `payload = NONE`.
+    pub(crate) fn alloc_regexp_with_shape(
+        &mut self,
+        prototype: ObjectId,
+        shape: ShapeId,
+        keep: &[Value],
+    ) -> Result<ObjectId, HeapError> {
+        let need = Need {
+            objects: 1,
+            shapes: 0,
+            values: [1, 0],
+            ..Need::default()
+        };
+        self.roots.stack.push(Value::object(prototype));
+        let res = self.safepoint(&need, keep);
+        self.roots.stack.pop_one();
+        res?;
+        let slots = self.values.alloc_slots(1, &mut self.gc.room);
+        self.values.set(slots, 0, Value::int32(0));
+        let header = ObjectHeader::new(
+            ObjectKind::RegExp,
+            shape,
+            slots,
+            Range::EMPTY,
+            NONE,
+            flags::EXTENSIBLE,
+        );
+        Ok(ObjectId(self.objects.alloc(header, &mut self.gc.room)))
     }
 
     pub fn array_length(&self, array: ObjectId) -> u32 {
@@ -1475,6 +1633,72 @@ impl Heap {
         self.alloc_string_record(StringRecord::new(repr))
     }
 
+    /// A string whose representation has zero external heap payload (inline or static).
+    #[inline]
+    pub(crate) fn alloc_inline_string_repr(
+        &mut self,
+        repr: StringRepr,
+    ) -> Result<StringId, HeapError> {
+        debug_assert_eq!(repr.owned_bytes(), 0);
+        let need = Need {
+            strings: 1,
+            ..Need::default()
+        };
+        self.safepoint(&need, &[])?;
+        Ok(StringId(
+            self.strings
+                .alloc(StringRecord::new(repr), &mut self.gc.room),
+        ))
+    }
+
+    /// Fast substring allocation for a flat string, looking up the source
+    /// `StringRecord` once and hitting the ASCII 1-char atom cache and inline
+    /// Latin-1 path directly.
+    #[inline]
+    pub(crate) fn alloc_substring_value(
+        &mut self,
+        string: StringId,
+        start: usize,
+        end: usize,
+        empty: StringId,
+    ) -> Result<Value, HeapError> {
+        let len = end - start;
+        if len == 0 {
+            return Ok(Value::string(empty));
+        }
+        if start == 0 && len == self.string_len(string) {
+            return Ok(Value::string(string));
+        }
+        match self.string(string).repr() {
+            StringRepr::OneByte(bytes) => {
+                if len == 1 {
+                    let byte = bytes[start];
+                    if byte < 128 {
+                        let cached = self.ascii_atoms[byte as usize];
+                        if cached != NONE && self.atom_mode == AtomMode::Weak {
+                            return Ok(Value::string(StringId(cached)));
+                        }
+                    }
+                    return self.intern_latin1(&[byte]).map(Value::string);
+                }
+                let repr = StringRepr::OneByte(string::Latin1::from_slice(&bytes[start..end]));
+                if len <= string::MAX_INLINE_LATIN1 {
+                    self.alloc_inline_string_repr(repr).map(Value::string)
+                } else {
+                    self.alloc_string_repr(repr).map(Value::string)
+                }
+            }
+            StringRepr::TwoByte(units) => {
+                if len == 1 {
+                    let unit = units[start];
+                    return self.intern_units(&[unit]).map(Value::string);
+                }
+                let repr = StringRepr::from_units(&units[start..end]);
+                self.alloc_string_repr(repr).map(Value::string)
+            }
+        }
+    }
+
     /// Sets an object flag (`flags::ERROR`).
     pub(crate) fn set_object_flag(&mut self, object: ObjectId, flag: u8) {
         self.objects.get_mut(object.0).flags |= flag;
@@ -1795,33 +2019,40 @@ impl Heap {
         self.insert_atom(StringRepr::from_units_with_width(units, one_byte), hash)
     }
 
-    /// The one-unit string `unit`, an atom: a Latin-1 unit's from
-    /// [`Heap::unit_strings`], which keeps it alive, so the atom mode does
-    /// not need to hold it.
+    /// The one-unit string `unit`, an atom.
     #[inline]
     pub fn unit_string(&mut self, unit: u16) -> Result<StringId, HeapError> {
-        if let Some(table) = &self.unit_strings
-            && let Some(&Some(id)) = table.get(usize::from(unit))
-        {
-            return Ok(id);
+        match u8::try_from(unit) {
+            Ok(byte) => self.intern_latin1(&[byte]),
+            Err(_) => self.intern_units(&[unit]),
         }
-        self.new_unit_string(unit)
-    }
-
-    #[inline(never)]
-    fn new_unit_string(&mut self, unit: u16) -> Result<StringId, HeapError> {
-        let Ok(byte) = u8::try_from(unit) else {
-            return self.intern_units(&[unit]);
-        };
-        let id = self.intern_latin1(&[byte])?;
-        self.unit_strings
-            .get_or_insert_with(|| Box::new([None; 256]))[usize::from(byte)] = Some(id);
-        Ok(id)
     }
 
     /// The atom of the Latin-1 string `bytes`; it allocates only when the
     /// atom is new.
     pub fn intern_latin1(&mut self, bytes: &[u8]) -> Result<StringId, HeapError> {
+        if bytes.len() == 1 && bytes[0] < 128 {
+            let b = bytes[0] as usize;
+            let cached = self.ascii_atoms[b];
+            if cached != NONE {
+                let id = StringId(cached);
+                if self.atom_mode != AtomMode::Weak {
+                    self.retain_atom(id);
+                }
+                return Ok(id);
+            }
+            let hash = string::content_hash(core::iter::once(u16::from(bytes[0])));
+            let id = if let Some(id) = self.atoms.find_one_byte(&self.strings, bytes, hash) {
+                self.retain_atom(id);
+                id
+            } else if let Some(id) = self.strings.shared().find_one_byte(bytes, hash) {
+                self.import_atom(id, hash)?
+            } else {
+                self.insert_atom(StringRepr::OneByte(bytes.into()), hash)?
+            };
+            self.ascii_atoms[b] = id.0;
+            return Ok(id);
+        }
         let hash = string::content_hash(bytes.iter().map(|&byte| u16::from(byte)));
         if let Some(id) = self.atoms.find_one_byte(&self.strings, bytes, hash) {
             self.retain_atom(id);

@@ -2,7 +2,7 @@
 //! ledger, `FORK-EXPLICIT-RESOURCE-MANAGEMENT-001`).
 //!
 //! A scope's first declaration opens its dispose region: a new dispose
-//! capability in a synthetic local, then a catch marker whose control is a
+//! capability in a synthetic local, then a catch region whose control is a
 //! `TryFinally`, so break, continue and return leave through the region's
 //! finally subroutine exactly as they leave a `try` with a `finally`. The
 //! scope's exit closes the region in the shape of `try … finally`: the
@@ -16,23 +16,19 @@
 //! at the declaration; `using` directly in a case clause is an early error.
 
 use crate::engine::api::error::Error;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::metadata::FunctionKind as BytecodeFunctionKind;
-use crate::engine::compiler::lexer::Keyword;
-use crate::engine::compiler::lexer::LexicalGoal;
-use crate::engine::compiler::lexer::Punctuator;
-use crate::engine::compiler::lexer::TokenKind;
+use crate::engine::compiler::hir::{
+    ExecutionKind, HirConstant, HirOp, HirRegionKind, HirTerminator, IdentAccess, RegionId, VReg,
+    VRegRange,
+};
+use crate::engine::compiler::lexer::{Keyword, LexicalGoal, Punctuator, TokenKind};
 use crate::engine::compiler::model::bindings::SyntheticLocalKind;
-use crate::engine::compiler::model::ir::IdentifierAccess;
-use crate::engine::compiler::model::ir::IrConstant;
 use crate::engine::compiler::model::scope::ScopeId;
-use crate::engine::compiler::parser::context::BreakControlKind;
-use crate::engine::compiler::parser::context::DisposeRegion;
-use crate::engine::compiler::parser::context::Parser;
-use crate::engine::compiler::parser::diagnostics::IdentifierContext;
-use crate::engine::compiler::parser::diagnostics::source_offset;
-use crate::engine::value::JsString;
-use crate::engine::value::PrimitiveValue as Value;
+use crate::engine::compiler::names::NameId;
+use crate::engine::compiler::parser::context::{
+    BreakControlKind, DisposeRegion, OpenDisposeRegion, Parser,
+};
+use crate::engine::compiler::parser::diagnostics::{IdentifierContext, source_offset};
+use crate::engine::value::{JsString, PrimitiveValue as Value};
 
 impl<'source> Parser<'source> {
     /// Whether a `using` (`Some(false)`) or `await using` (`Some(true)`)
@@ -51,7 +47,7 @@ impl<'source> Parser<'source> {
             TokenKind::Keyword(Keyword::Await)
                 if matches!(
                     self.current_ir().execution_kind,
-                    BytecodeFunctionKind::Async | BytecodeFunctionKind::AsyncGenerator
+                    ExecutionKind::Async | ExecutionKind::AsyncGenerator
                 ) && self.current_ir().context.in_function_body =>
             {
                 true
@@ -121,15 +117,31 @@ impl<'source> Parser<'source> {
             }
             let site = source_offset(initializer_span)?;
             self.parse_assignment()?;
+            let value = self.pop_val()?;
             if let Some(definition) = self.take_anonymous_function_definition() {
-                let name_constant = self.add_constant(IrConstant::Primitive(Value::String(
+                let name_constant = self.add_constant(HirConstant::Primitive(Value::String(
                     JsString::try_from_utf8(self.names.name(name))?,
                 )))?;
-                self.emit_anonymous_set_name(definition, Instruction::SetName(name_constant))?;
+                self.emit_anonymous_set_name_fixed(definition, value, name_constant)?;
             }
-            self.emit_instruction(Instruction::GetLocal(local))?;
-            self.emit_instruction(Instruction::DisposeAdd(is_async))?;
-            self.emit_identifier_at(name, name_span, IdentifierAccess::Initialize, site)?;
+            let capability = self.dispose_capability(local);
+            self.emit_void_at(
+                HirOp::DisposeAdd {
+                    value,
+                    capability,
+                    is_async,
+                },
+                None,
+            );
+            let scope = self.current_ir().context.current_scope;
+            self.emit_ident_write(
+                name,
+                name_span,
+                scope,
+                IdentAccess::Initialize,
+                value,
+                Some(site),
+            )?;
             if !self.consume_punctuator(Punctuator::Comma)? {
                 break;
             }
@@ -142,7 +154,7 @@ impl<'source> Parser<'source> {
     /// errors.
     pub(in crate::engine::compiler) fn parse_using_binding_identifier(
         &mut self,
-    ) -> Result<crate::engine::compiler::names::NameId, Error> {
+    ) -> Result<NameId, Error> {
         let token = *self.current();
         let TokenKind::Identifier(identifier) = token.kind else {
             return Err(self.syntax_here("variable name expected"));
@@ -173,12 +185,12 @@ impl<'source> Parser<'source> {
     }
 
     /// The `for (using x of …)` head binding, in the assignment fragment
-    /// with the iterated value on the stack: each iteration gets a new
-    /// capability, then the value is added and the binding initialized. The
-    /// region's catch marker follows the fragment
-    /// ([`Self::enter_for_of_dispose_region`]).
+    /// with the iterated value `item`: each iteration gets a new capability,
+    /// then the value is added and the binding initialized. The region's
+    /// catch follows the fragment ([`Self::enter_for_of_dispose_region`]).
     pub(in crate::engine::compiler) fn parse_for_of_using_binding(
         &mut self,
+        item: VReg,
         is_async: bool,
     ) -> Result<(), Error> {
         if is_async {
@@ -188,15 +200,24 @@ impl<'source> Parser<'source> {
         let name_span = self.current().span;
         let name = self.parse_using_binding_identifier()?;
         let local = self.begin_dispose_region(is_async)?;
-        self.emit_instruction(Instruction::GetLocal(local))?;
-        self.emit_instruction(Instruction::DisposeAdd(is_async))?;
-        self.emit_identifier_at(
+        let capability = self.dispose_capability(local);
+        self.emit_void_at(
+            HirOp::DisposeAdd {
+                value: item,
+                capability,
+                is_async,
+            },
+            None,
+        );
+        let scope = self.current_ir().context.current_scope;
+        self.emit_ident_write(
             name,
             name_span,
-            IdentifierAccess::Initialize,
-            source_offset(name_span)?,
-        )?;
-        Ok(())
+            scope,
+            IdentAccess::Initialize,
+            item,
+            Some(source_offset(name_span)?),
+        )
     }
 
     /// The local of the current scope's dispose region, opening the region
@@ -210,8 +231,7 @@ impl<'source> Parser<'source> {
             return Ok(region.local);
         }
         let local = self.begin_dispose_region(is_async)?;
-        self.emit_dispose_catch()?;
-        self.push_dispose_control()?;
+        self.enter_dispose_region()?;
         Ok(local)
     }
 
@@ -220,49 +240,73 @@ impl<'source> Parser<'source> {
         let function = &mut self.functions[self.current_function];
         let local =
             function.add_synthetic_local(SyntheticLocalKind::DisposeCapability, &mut self.names)?;
-        self.emit_instruction(Instruction::DisposeNew)?;
-        self.emit_instruction(Instruction::PutLocal(local))?;
+        let (_, capability) = self.emit_val_op_at(HirOp::DisposeNew, None);
+        self.emit_void_at(
+            HirOp::PutLocal {
+                local,
+                val: capability,
+                check: false,
+            },
+            None,
+        );
         let context = &mut self.current_ir_mut().context;
         let scope = context.current_scope;
-        let entry_depth = context.stack_depth;
         context.dispose_regions.push(DisposeRegion {
             scope,
             local,
-            catch_jump: None,
-            entry_depth,
             is_async,
+            open: None,
         });
         Ok(local)
     }
 
-    fn emit_dispose_catch(&mut self) -> Result<(), Error> {
-        let entry_depth = self.current_ir().context.stack_depth;
-        let catch_jump = self.emit_instruction(Instruction::Catch(u32::MAX))?;
-        let region = self
-            .current_ir_mut()
+    /// The capability in its region's local.
+    fn dispose_capability(&mut self, local: u16) -> VReg {
+        self.emit_val_op_at(
+            HirOp::GetLocal {
+                local,
+                check: false,
+            },
+            None,
+        )
+        .1
+    }
+
+    /// Moves emission into a new catch region of the innermost dispose
+    /// region, under its `TryFinally` control.
+    fn enter_dispose_region(&mut self) -> Result<(), Error> {
+        let outer_region = self.current_region();
+        let handler = self.alloc_block_in(outer_region);
+        let exception = self.current_ir_mut().hir.add_block_param(handler);
+        let catch_region = self.current_ir_mut().hir.push_region(
+            outer_region,
+            HirRegionKind::Catch { handler },
+            None,
+        );
+        let subroutine = self.alloc_block_in(outer_region);
+        let (ret_var, ret_fresh) = self.acquire_ret_var()?;
+        let body = self.alloc_block_in(catch_region);
+        self.seal_with_goto(body, &[]);
+        self.switch_to_block(body);
+        self.push_try_finally_control(outer_region, Some((subroutine, ret_var)));
+        self.current_ir_mut()
             .context
             .dispose_regions
             .last_mut()
-            .ok_or_else(|| Error::internal("dispose region disappeared"))?;
-        region.catch_jump = Some(catch_jump);
-        region.entry_depth = entry_depth;
-        Ok(())
-    }
-
-    fn push_dispose_control(&mut self) -> Result<(), Error> {
-        let entry_depth = self
-            .current_ir()
-            .context
-            .dispose_regions
-            .last()
             .ok_or_else(|| Error::internal("dispose region disappeared"))?
-            .entry_depth;
-        self.push_break_control(BreakControlKind::TryFinally, None, entry_depth + 1, 1);
+            .open = Some(OpenDisposeRegion {
+            outer_region,
+            handler,
+            exception,
+            subroutine,
+            ret_var,
+            ret_fresh,
+        });
         Ok(())
     }
 
     /// Whether the innermost region is the head region of the for-of scope
-    /// `scope`, its catch marker not yet emitted.
+    /// `scope`, its catch region not yet entered.
     pub(in crate::engine::compiler) fn pending_for_of_dispose_region(
         &self,
         scope: ScopeId,
@@ -271,27 +315,13 @@ impl<'source> Parser<'source> {
             .context
             .dispose_regions
             .last()
-            .is_some_and(|region| region.scope == scope && region.catch_jump.is_none())
+            .is_some_and(|region| region.scope == scope && region.open.is_none())
     }
 
-    /// After a for-of head's assignment fragment: the catch marker, which
-    /// stays on the stack through the body.
+    /// Before a for-of body, inside the loop's own control: the catch region
+    /// of the head's binding, through the body.
     pub(in crate::engine::compiler) fn enter_for_of_dispose_region(&mut self) -> Result<(), Error> {
-        self.emit_dispose_catch()
-    }
-
-    /// Before a for-of body: the region's `TryFinally` control.
-    pub(in crate::engine::compiler) fn push_for_of_dispose_control(&mut self) -> Result<(), Error> {
-        self.push_dispose_control()
-    }
-
-    /// Whether `scope` has an open dispose region.
-    pub(in crate::engine::compiler) fn has_dispose_region(&self, scope: ScopeId) -> bool {
-        self.current_ir()
-            .context
-            .dispose_regions
-            .last()
-            .is_some_and(|region| region.scope == scope)
+        self.enter_dispose_region()
     }
 
     /// Closes the dispose region of `scope`, if it has one, at the scope's
@@ -300,105 +330,116 @@ impl<'source> Parser<'source> {
         &mut self,
         scope: ScopeId,
     ) -> Result<(), Error> {
-        if !self.has_dispose_region(scope) {
+        let regions = &mut self.current_ir_mut().context.dispose_regions;
+        if regions.last().is_none_or(|region| region.scope != scope) {
             return Ok(());
         }
-        let region = self
-            .current_ir_mut()
-            .context
-            .dispose_regions
+        let region = regions
             .pop()
             .ok_or_else(|| Error::internal("dispose region disappeared"))?;
-        let catch_jump = region
-            .catch_jump
-            .ok_or_else(|| Error::internal("dispose region has no catch marker"))?;
-        let entry_depth = region.entry_depth;
-        self.require_stack_depth(entry_depth + 1, "using scope")?;
-        let control = self.pop_break_control()?;
-        if control.kind != BreakControlKind::TryFinally {
+        let open = region
+            .open
+            .ok_or_else(|| Error::internal("dispose region was never entered"))?;
+        if self.pop_break_control()?.kind != BreakControlKind::TryFinally {
             return Err(Error::internal("using scope lost its finally control"));
         }
-        let mut gosubs = control.finally_gosubs;
 
-        // Normal completion.
-        self.emit_instruction(Instruction::DropCatch)?;
-        self.emit_instruction(Instruction::Undefined)?;
-        gosubs.push(self.emit_instruction(Instruction::Gosub(u32::MAX))?);
-        self.emit_instruction(Instruction::Drop)?;
-        let end_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
+        // Normal completion: out of the catch region, then the subroutine.
+        let exit = self.alloc_block_in(open.outer_region);
+        let after = self.alloc_block_in(open.outer_region);
+        self.seal_with_goto(exit, &[]);
+        self.switch_to_block(exit);
+        let gosub = |ret_block| HirTerminator::Gosub {
+            target: open.subroutine,
+            ret_var: open.ret_var,
+            ret_block,
+        };
+        self.terminate(gosub(after), None);
 
-        // Throw completion: the thrown value where the marker was. The
-        // subroutine throws the recorded completion, so the rethrow after it
-        // is never reached.
-        self.current_ir_mut().context.stack_depth = entry_depth + 1;
-        let handler = self.current_ir().ops.len();
-        self.patch_jump(catch_jump, handler)?;
-        self.emit_instruction(Instruction::Dup)?;
-        self.emit_instruction(Instruction::GetLocal(region.local))?;
-        self.emit_instruction(Instruction::DisposeRecordError)?;
-        gosubs.push(self.emit_instruction(Instruction::Gosub(u32::MAX))?);
-        self.emit_instruction(Instruction::Throw)?;
+        // Throw completion. The subroutine throws the recorded completion,
+        // so the rethrow after it is never reached.
+        self.switch_to_block(open.handler);
+        let capability = self.dispose_capability(region.local);
+        self.emit_void_at(
+            HirOp::DisposeRecordError {
+                error: open.exception,
+                capability,
+            },
+            None,
+        );
+        let rethrow = self.alloc_block_in(open.outer_region);
+        self.terminate(gosub(rethrow), None);
+        self.switch_to_block(rethrow);
+        self.terminate(HirTerminator::Throw(open.exception), None);
 
-        // The finally subroutine, entered with a pending value and the
-        // return address.
-        let subroutine = self.current_ir().ops.len();
-        for gosub in gosubs {
-            self.patch_jump(gosub, subroutine)?;
-        }
-        let depth = entry_depth + 2;
-        self.current_ir_mut().context.stack_depth = depth;
+        self.switch_to_block(open.subroutine);
         if region.is_async {
-            self.emit_async_disposal(region.local, depth)?;
+            self.emit_async_disposal(region.local, open.outer_region);
         } else {
-            self.emit_instruction(Instruction::GetLocal(region.local))?;
-            self.emit_instruction(Instruction::DisposeSync)?;
+            let capability = self.dispose_capability(region.local);
+            self.emit_void_at(HirOp::DisposeSync(capability), None);
         }
-        self.require_stack_depth(depth, "using scope disposal")?;
-        self.emit_instruction(Instruction::Ret)?;
+        self.terminate(
+            HirTerminator::Ret {
+                ret_var: open.ret_var,
+            },
+            None,
+        );
+        self.release_ret_var(open.ret_var, true, open.ret_fresh);
 
-        let end = self.current_ir().ops.len();
-        self.patch_jump(end_jump, end)?;
-        self.current_ir_mut().context.stack_depth = entry_depth;
+        self.switch_to_block(after);
         Ok(())
     }
 
-    /// `DisposeResources` with its awaits: each step's value is awaited
-    /// under a catch marker whose handler records the throw.
-    fn emit_async_disposal(&mut self, local: u16, depth: usize) -> Result<(), Error> {
-        let to_jump = |target: usize| {
-            u32::try_from(target).map_err(|_| Error::internal("using disposal target overflow"))
-        };
-        let top = self.current_ir().ops.len();
-        let catch_jump = self.emit_instruction(Instruction::Catch(u32::MAX))?;
-        self.emit_instruction(Instruction::GetLocal(local))?;
-        self.emit_instruction(Instruction::DisposeStep)?;
-        let done_jump = self.emit_instruction(Instruction::IfFalse(u32::MAX))?;
-        self.emit_instruction(Instruction::Await)?;
-        self.emit_instruction(Instruction::Drop)?;
-        self.emit_instruction(Instruction::DropCatch)?;
-        self.emit_instruction(Instruction::Goto(to_jump(top)?))?;
+    /// `DisposeResources` with its awaits: each step's value is awaited in a
+    /// catch region whose handler records the throw.
+    fn emit_async_disposal(&mut self, local: u16, outer_region: RegionId) {
+        let failed = self.alloc_block_in(outer_region);
+        let error = self.current_ir_mut().hir.add_block_param(failed);
+        let await_region = self.current_ir_mut().hir.push_region(
+            outer_region,
+            HirRegionKind::Catch { handler: failed },
+            None,
+        );
+        let step = self.alloc_block_in(await_region);
+        let wait = self.alloc_block_in(await_region);
+        let done = self.alloc_block_in(outer_region);
+        self.seal_with_goto(step, &[]);
 
-        // Every resource is disposed: the marker and the unused value.
-        self.current_ir_mut().context.stack_depth = depth + 2;
-        let done = self.current_ir().ops.len();
-        self.patch_jump(done_jump, done)?;
-        self.emit_instruction(Instruction::Drop)?;
-        self.emit_instruction(Instruction::DropCatch)?;
-        self.emit_instruction(Instruction::GetLocal(local))?;
-        self.emit_instruction(Instruction::DisposeFinish)?;
-        let finished_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
+        self.switch_to_block(step);
+        let capability = self.dispose_capability(local);
+        let more_dst = self.current_ir_mut().hir.fresh_vreg();
+        let (_, value) = self.emit_val_op_at(
+            HirOp::DisposeStep {
+                capability,
+                more_dst,
+            },
+            None,
+        );
+        self.terminate(
+            HirTerminator::Branch {
+                cond: more_dst,
+                then_block: wait,
+                then_args: VRegRange::EMPTY,
+                else_block: done,
+                else_args: VRegRange::EMPTY,
+            },
+            None,
+        );
+
+        self.switch_to_block(wait);
+        let _ = self.emit_val_op_at(HirOp::Await(value), None);
+        self.seal_with_goto(step, &[]);
 
         // The awaited disposal threw.
-        self.current_ir_mut().context.stack_depth = depth + 1;
-        let handler = self.current_ir().ops.len();
-        self.patch_jump(catch_jump, handler)?;
-        self.emit_instruction(Instruction::GetLocal(local))?;
-        self.emit_instruction(Instruction::DisposeRecordError)?;
-        self.emit_instruction(Instruction::Goto(to_jump(top)?))?;
+        self.switch_to_block(failed);
+        let capability = self.dispose_capability(local);
+        self.emit_void_at(HirOp::DisposeRecordError { error, capability }, None);
+        self.seal_with_goto(step, &[]);
 
-        self.current_ir_mut().context.stack_depth = depth;
-        let finished = self.current_ir().ops.len();
-        self.patch_jump(finished_jump, finished)?;
-        Ok(())
+        // Every resource is disposed.
+        self.switch_to_block(done);
+        let capability = self.dispose_capability(local);
+        self.emit_void_at(HirOp::DisposeFinish(capability), None);
     }
 }

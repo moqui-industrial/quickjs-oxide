@@ -18,10 +18,10 @@ quickjs-oxide is a Rust JavaScript engine available through its command-line app
 <!-- current-test262-metrics:start -->
 The authoritative Test262 vector has:
 
-- 82,359 passes out of the 84,503 variants in QuickJS 2026-06-04's scope, with the fork's features (97.463%)
-- 82,359 full-corpus passes out of 102,037 variants (80.715%)
+- 82,363 passes out of the 84,503 variants in QuickJS 2026-06-04's scope, with the fork's features (97.468%)
+- 82,363 full-corpus passes out of 102,037 variants (80.719%)
 - 84,288 eligible variants out of 102,037 (82.605%)
-- 1,929 failures and no timeouts among the 84,288 eligible variants
+- 1,925 failures and no timeouts among the 84,288 eligible variants
 <!-- current-test262-metrics:end -->
 
 The profile, admission vector and result hashes are recorded in [`dev-support/test262/current.conf`](../dev-support/test262/current.conf). [Test262 guidance](test262.md) explains the runner and metric definitions.

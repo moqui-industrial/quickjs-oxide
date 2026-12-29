@@ -1,9 +1,13 @@
 //! The embedding API: every method through the public surface.
 
+#[path = "embedding_api/dictionary_ic.rs"]
+mod dictionary_ic;
 #[path = "embedding_api/heap_limits.rs"]
 mod heap_limits;
 #[path = "embedding_api/lazy_builtins.rs"]
 mod lazy_builtins;
+#[path = "embedding_api/regexp_general_semantics.rs"]
+mod regexp_general_semantics;
 #[path = "embedding_api/typed_array_fast_access.rs"]
 mod typed_array_fast_access;
 
@@ -2260,9 +2264,9 @@ fn a_host_limits_the_steps_of_one_regexp_match() {
     let limit = Some(1_000_000);
     // a one-byte and a two-byte subject, and through replace
     for source in [
-        "/(a+)+$/.test('a'.repeat(40) + '!')",
-        "/(a+)+$/.test('a'.repeat(40) + '\\u{20ac}')",
-        "('a'.repeat(40) + '!').replace(/(a+)+$/, '')",
+        "/(a+)+\\1$/.test('a'.repeat(40) + '!')",
+        "/(a+)+\\1$/.test('a'.repeat(40) + '\\u{20ac}')",
+        "('a'.repeat(40) + '!').replace(/(a+)+\\1$/, '')",
     ] {
         let caught = format!(
             "var name = 'none'; try {{ {source} }} catch (e) {{ name = e.name + ': ' + e.message }} name"
@@ -2279,14 +2283,97 @@ fn a_host_limits_the_steps_of_one_regexp_match() {
     let many = "'ab '.repeat(200000).match(/a[a-z]*b/g).length";
     assert_eq!(run(limit, many), Ok(Value::Int(200_000)));
     // about 6 million steps in one match: over the limit, and within none
-    let long = "/(a+)+$/.test('a'.repeat(20) + '!')";
+    let long = "/(a+)+\\1$/.test('a'.repeat(20) + '!')";
     assert!(run(limit, long).is_err());
     assert_eq!(run(None, long), Ok(Value::Bool(false)));
 }
 
+/// An optional chain that ends an expression leaves the assignments, updates,
+/// deletes and calls after it alone; one that is itself the target is refused.
+#[test]
+fn an_expression_after_an_optional_chain_is_its_own() {
+    let (_runtime, context) = runtime();
+    context
+        .eval("var a = { b: { c: 1 } }, c = 0, o = { p: 1, m() { return this.p; } };")
+        .unwrap();
+    for (source, expected) in [
+        ("a?.b; c = 1; c", 1),
+        ("a?.b\nc = (2)\nc", 2),
+        ("(() => { let q = a?.b\nc = 3\nreturn c })()", 3),
+        ("a?.b, c = 4; c", 4),
+        ("[a?.b]; c = 5; c", 5),
+        ("a?.b; c++; c", 6),
+        ("a?.b; ++c; c", 7),
+        ("a?.b; c += 3; c", 10),
+        ("a?.b; c ||= 3; c", 10),
+        ("c = 0; a?.b; c ??= 3; c", 0),
+        ("o?.p; o.p = 2; o.m()", 2),
+        ("o?.m; delete o.p; 'p' in o ? 1 : 0", 0),
+        ("a?.b; for (c of [8, 9]); c", 9),
+        ("(a?.b).c", 1),
+        ("o.p = 5; (o?.m)()", 5),
+    ] {
+        assert_eq!(context.eval(source), Ok(Value::Int(expected)), "{source}");
+    }
+    for source in ["a?.b = 1", "(a?.b) = 1", "a?.b++", "--a?.b", "c; a?.b += 1"] {
+        assert!(context.eval(source).is_err(), "{source}");
+    }
+}
+
+/// A name that is not defined is reported where it is read.
+#[test]
+fn an_undefined_name_is_reported_where_it_is_read() {
+    let (_runtime, context) = runtime();
+    for (source, position) in [
+        ("\n let q = foo", ":2:10)"),
+        ("\nvar [a = foo] = []", ":2:10)"),
+        ("\nif (foo) 1", ":2:5)"),
+        ("\n({ foo })", ":2:4)"),
+        ("\n(() => {\n  return foo;\n})()", ":3:10)"),
+        ("\nfor (const a of foo) 1", ":2:17)"),
+        ("\nlet x = 1;\nx = foo", ":3:5)"),
+    ] {
+        let source = format!(
+            "(() => {{ try {{ (0, eval)({source:?}) }} catch (e) {{ return e.stack.split('\\n')[0].trim().endsWith({position:?}) }} }})()"
+        );
+        assert_eq!(context.eval(&source), Ok(Value::Bool(true)), "{source}");
+    }
+}
+
+/// A class with fields leaves `yield` and `await` as they are in the function
+/// around it, whose body the compiler reads twice.
+#[test]
+fn a_class_field_keeps_the_functions_yield_and_await() {
+    let (_runtime, context) = runtime();
+    for fields in [
+        "a = 1",
+        "#a = 1",
+        "static a = 1",
+        "static #a = 1",
+        "['a'] = 1",
+        "a = () => 1; #b = 2",
+    ] {
+        for source in [
+            format!(
+                "function* g() {{ class C {{ {fields} }}; const x = [yield 9]; return x[0]; }} const i = g(); i.next(); i.next(7).value"
+            ),
+            format!(
+                "let got = 0; async function f() {{ class C {{ {fields} }}; got = await 7; }} f(); 7"
+            ),
+            format!("(() => {{ var yield = 7; class C {{ {fields} }}; return yield; }})()"),
+            format!(
+                "function* g() {{ class C {{ {fields}; [yield 7]() {{}} }}; yield 8; }} g().next().value"
+            ),
+        ] {
+            let source = format!("(0, eval)({source:?})");
+            assert_eq!(context.eval(&source), Ok(Value::Int(7)), "{source}");
+        }
+    }
+}
+
 #[test]
 fn a_backtracking_regexp_stops_at_an_interrupt() {
-    // (a+)+$ on a long run of a's that does not end the input backtracks
+    // (a+)+\1$ (the back-reference keeps it from the DFA) on a long run of a's that does not end the input backtracks
     // exponentially: only the matcher's own polling stops it.
     struct Deadline(std::time::Instant);
     impl Host for Deadline {
@@ -2300,7 +2387,7 @@ fn a_backtracking_regexp_stops_at_an_interrupt() {
     let started = std::time::Instant::now();
     assert_eq!(
         timed_context.eval(
-            "try { /(a+)+$/.test('a'.repeat(40) + '!') } catch (e) { globalThis.caught = 1 }"
+            "try { /(a+)+\\1$/.test('a'.repeat(40) + '!') } catch (e) { globalThis.caught = 1 }"
         ),
         Err(RuntimeError::Interrupted)
     );
@@ -2314,7 +2401,7 @@ fn a_backtracking_regexp_stops_at_an_interrupt() {
     let (runtime, context) = self::runtime();
     let thread = interrupt_later(&runtime, std::time::Duration::from_millis(50));
     assert_eq!(
-        context.eval("('ж' + 'a'.repeat(40) + '!').replace(/(a+)+$/, () => 'x')"),
+        context.eval("('ж' + 'a'.repeat(40) + '!').replace(/(a+)+\\1$/, () => 'x')"),
         Err(RuntimeError::Interrupted)
     );
     thread.join().unwrap();
